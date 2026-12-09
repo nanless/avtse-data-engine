@@ -1,0 +1,27 @@
+# ==============================================================================
+# dev_a800_2gpus Production Configuration (2x NVIDIA A800-SXM4-80GB, 463GiB RAM)
+# Inherits all defaults from configs/default.yaml and binds verified local paths.
+# ==============================================================================
+
+paths:
+  tos_conformed_root: "/aispeech-cfs/voiceprint/data/multimodal/_local_overflow_20261118/multimodal/audio-visual/derived/avsr_reproduction/avspeech_scaled_v1/conformed"
+  avspeech_annotations_dir: "/root/group-shared/voiceprint/data/multimodal/avspeech/annotations"
+  companion_multimodal_root: "/aispeech-cfs/voiceprint/data/multimodal"
+  shm_staging_dir: "/dev/shm/avtse_engine_work"
+  min_shm_free_mb: 4096
+  output_root: "/root/group-shared/voiceprint/data/multimodal/multimodal/audio-visual/derived/avtse_curated_v1"
+
+models:
+  nemotron3_diar_onnx: "/root/group-shared/voiceprint/annotation_v2_20261125/models_v80/nemotron-3-diarization-onnx/onnx/model.onnx"
+  redimnet2_plus_onnx: "/root/group-shared/voiceprint/annotation_v2_20261125/models_v80/redimnet2-plus-onnx/speaker/redimnet2_plus_fp32.onnx"
+  brouhaha_onnx: "/root/group-shared/voiceprint/annotation_v2_20261125/models/tier_a_2026/brouhaha.onnx"
+  silero_vad_onnx: "/root/group-shared/voiceprint/annotation_v2_20261125/models/tier_a_2026/silero_vad_v6.3.onnx"
+  dnsmos_primary_onnx: "/root/code/github_repos/DNS-Challenge/DNSMOS/DNSMOS/sig_bak_ovr.onnx"
+  dnsmos_p808_onnx: "/root/code/github_repos/DNS-Challenge/DNSMOS/DNSMOS/model_v8.onnx"
+  insightface_root: "/root/group-shared/voiceprint/models/avtse_engine/insightface"
+  talknet_asd_ckpt: "/root/group-shared/voiceprint/models/avtse_engine/pretrain_AVA.model"
+
+hardware:
+  num_gpus: 2
+  io_prefetch_workers: 8
+  ort_gpu_mem_limit_gb: 6.0

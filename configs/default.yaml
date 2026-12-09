@@ -1,0 +1,136 @@
+# ==============================================================================
+# Default Configuration for avtse-data-engine
+# Unified Multi-Corpus Long-Form Audio-Visual Target Speaker Extraction Engine
+# ==============================================================================
+
+pipeline:
+  version: "1.0.0"
+  video_fps: 25
+  audio_sample_rate: 16000
+  samples_per_video_frame: 640   # Exact integer lock: 16000 / 25 = 640 (40.0ms/frame)
+  normalize_audio: false         # CRITICAL: Never RMS/peak-normalize windows independently
+
+paths:
+  tos_conformed_root: "/aispeech-cfs/voiceprint/data/multimodal/_local_overflow_20261118/multimodal/audio-visual/derived/avsr_reproduction/avspeech_scaled_v1/conformed"
+  avspeech_annotations_dir: "/root/group-shared/voiceprint/data/multimodal/avspeech/annotations"
+  companion_multimodal_root: "/aispeech-cfs/voiceprint/data/multimodal"
+  shm_staging_dir: "/dev/shm/avtse_engine_work"
+  min_shm_free_mb: 4096
+  output_root: "./outputs/avtse_curated_v1"
+
+models:
+  nemotron3_diar_onnx: "/root/group-shared/voiceprint/annotation_v2_20261125/models_v80/nemotron-3-diarization-onnx/onnx/model.onnx"
+  redimnet2_plus_onnx: "/root/group-shared/voiceprint/annotation_v2_20261125/models_v80/redimnet2-plus-onnx/speaker/redimnet2_plus_fp32.onnx"
+  brouhaha_onnx: "/root/group-shared/voiceprint/annotation_v2_20261125/models/tier_a_2026/brouhaha.onnx"
+  silero_vad_onnx: "/root/group-shared/voiceprint/annotation_v2_20261125/models/tier_a_2026/silero_vad_v6.3.onnx"
+  dnsmos_primary_onnx: "/root/code/github_repos/DNS-Challenge/DNSMOS/DNSMOS/sig_bak_ovr.onnx"
+  dnsmos_p808_onnx: "/root/code/github_repos/DNS-Challenge/DNSMOS/DNSMOS/model_v8.onnx"
+  insightface_root: "/root/group-shared/voiceprint/models/avtse_engine/insightface"
+  talknet_asd_ckpt: "/root/group-shared/voiceprint/models/avtse_engine/pretrain_AVA.model"
+
+visual:
+  crop_size: 112                 # 112x112 full-face RGB preserving jaw/cheek/nods & closed-mouth context
+  mouth_roi_size: 88             # Optional derived 88x88 mouth sub-crop
+  savgol_window_frames: 9        # Zero-phase Savitzky-Golay on 5 rigid upper-face landmarks ONLY
+  savgol_polyorder: 2
+  anchor_max_norm_dist: 0.28     # Max normalized Euclidean distance to official CSV (face_x, face_y) at t=start
+  viterbi_switch_penalty: 0.35   # Anti-swap track penalty across co-occurring faces
+  duplicate_box_cos_thresh: 0.92 # Face embedding cosine collision threshold
+  min_valid_face_ratio: 0.85
+
+arbitration_fsm:
+  # Platinum self-enrollment pass thresholds (Pass 1)
+  platinum_min_dur_s: 1.2
+  platinum_asd_min: 0.80
+  platinum_other_asd_max: 0.15
+  platinum_vad_min: 0.75
+  platinum_ovl_max: 0.12
+  platinum_sync_min: 0.65
+
+  # 25Hz 4-state frame routing thresholds (Pass 2)
+  state_a_clean:
+    vad_min: 0.55
+    ovl_max: 0.28
+    asd_min: 0.60
+    sync_min: 0.50
+    sv_min: 0.52
+  state_a_overlap:
+    ovl_min: 0.28
+    asd_min: 0.68
+    sync_min: 0.48
+    sv_min: 0.48
+  state_b_static:
+    vad_max: 0.25
+    asd_max: 0.25
+  state_b_hard:
+    vad_min: 0.45
+    ovl_single_max: 0.25
+    sv_veto_max: 0.34            # Voiceprint Veto: off-screen speaker talking while target moves lips
+    sync_veto_max: 0.32
+    sv_ambig_max: 0.44
+    mar_diff_motion_min: 0.015   # Splits State B-Hard into B-Hard-Motion vs B-Hard-Still
+  state_c_occluded:
+    vad_min: 0.55
+    ovl_max: 0.25
+    sv_min: 0.58
+
+  guard_collar_frames: 3         # +-120ms (3 frames @ 25fps) pre/post-articulation protection collar
+  min_state_a_frames: 5          # 200ms Schmitt hysteresis minimum active duration
+  fill_state_a_gap_frames: 3     # Fill <= 120ms intra-word plosive closures
+  min_state_b_frames: 10         # 400ms minimum negative interval duration
+
+quality_gates:
+  hpf_cutoff_hz: 20.0
+  tier_gold:
+    min_eff_bandwidth_hz: 7200.0
+    max_clipping_ratio: 0.0005
+    max_bgm_enr_db: -22.0        # Instrumental-to-vocal energy ratio <= -22 dB (100% raw waveform kept)
+    max_overlap_ratio: 0.0
+    min_sliding_sv_cos: 0.82
+    min_brouhaha_snr_db: 25.0
+    min_brouhaha_c50_db: 18.0    # Prevents double-reverberation when convolving synthetic RIRs
+    min_dnsmos_bak: 4.10         # Gate strictly on BAK (background cleanliness), NOT OVRL>=4.0!
+    min_dnsmos_sig: 3.50
+    min_dnsmos_ovrl: 3.40
+  tier_silver:
+    min_eff_bandwidth_hz: 6800.0
+    max_clipping_ratio: 0.001
+    max_bgm_enr_db: -12.0        # -22 dB < ENR <= -12 dB routed through phase-preserving spectral mask
+    max_overlap_ratio: 0.02
+    min_sliding_sv_cos: 0.75
+    min_purified_sv_cos: 0.85    # Post-purification ReDimNet2-Plus(raw, clean) >= 0.85 mandatory
+    min_brouhaha_snr_db: 18.0
+    min_brouhaha_c50_db: 12.0
+    min_dnsmos_bak: 3.80
+    min_dnsmos_sig: 3.20
+    min_dnsmos_ovrl: 3.20
+
+dynamic_mixing:
+  episode_min_s: 15.0
+  episode_max_s: 45.0
+  crossfade_ms: 20.0             # 20ms Half-Hann crossfade at clip boundaries (eliminates click shortcuts)
+  # Golden 4-state timeline ratio per episode:
+  target_ratio_ss: 0.42          # Target speaking + 1~3 interferers + noise
+  target_ratio_sq: 0.23          # Target speaking solo + background noise
+  target_ratio_qs: 0.23          # CRITICAL NEGATIVE: Target visible & silent + loud interferer (GT = 0)
+  target_ratio_qq: 0.12          # Pure background noise, zero speech (GT = 0)
+  interferer_count_probs: [0.75, 0.20, 0.05]  # 1, 2, or 3 interfering speakers
+  sir_db_range: [-10.0, 15.0]
+  snr_db_range: [-5.0, 20.0]
+  qs_hard_lip_motion_prob: 0.30  # 30% of QS uses non-vocal lip motion / desynced open-mouth video
+  av_jitter_prob: 0.50
+  av_jitter_max_frames: 3        # +-3 frames (+-120ms @ 25fps) global A/V offset robustness
+  visual_occlusion_prob: 0.35
+  full_visual_dropout_prob: 0.10
+  rir:
+    enabled: true
+    rt60_range_s: [0.15, 0.70]
+    early_reflection_ms: 50.0    # Target GT = direct sound + first 50ms early reflections
+
+loss:
+  stft_weight: 0.5
+  stft_compress_exp: 0.3
+  silent_weight: 0.05
+  silent_soft_floor: 0.00031622776  # 10^-3.5 (-35 dB soft floor relative to mixture energy)
+  pvad_bce_weight: 0.20
+  eps: 1.0e-8

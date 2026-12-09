@@ -1,0 +1,40 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+build/
+dist/
+*.egg-info/
+
+# Local runtime overrides & artifacts
+configs/*.local.yaml
+artifacts/
+outputs/
+work/
+logs/
+*.log
+/tmp_*
+
+# Heavy media, checkpoints & archives (never commit binaries/weights)
+*.onnx
+*.onnx_data
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.nemo
+*.tar
+*.tar.gz
+*.zip
+*.mp4
+*.wav
+*.flac
+*.parquet
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

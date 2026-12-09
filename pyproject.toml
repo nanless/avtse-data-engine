@@ -1,0 +1,75 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "avtse-data-engine"
+version = "1.0.0"
+description = "Unified Multi-Corpus Long-Form Audio-Visual Target Speaker Extraction (AV-TSE) Data Curation, Tri-Modal 25Hz Active-Speaker Arbitration, Clean Vocal Purification, and 4-State Dynamic Mixing Engine (AVSpeech, VoxCeleb2, LRS3, CANDOR, RoomReader & Wild Video Corpora)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+authors = [
+  {name = "nanless", email = "francis7999@outlook.com"}
+]
+keywords = [
+  "audio-visual-target-speaker-extraction",
+  "speech-separation",
+  "multimodal-data-curation",
+  "active-speaker-detection",
+  "silence-suppression",
+  "voiceprint",
+  "dynamic-mixing",
+  "avspeech",
+  "voxceleb2",
+  "candor",
+  "roomreader"
+]
+dependencies = [
+  "numpy>=1.24",
+  "scipy>=1.11",
+  "torch>=2.1",
+  "torchaudio>=2.1",
+  "onnxruntime-gpu>=1.18; platform_system == 'Linux'",
+  "av>=11.0",
+  "opencv-python-headless>=4.8",
+  "soundfile>=0.12",
+  "librosa>=0.10",
+  "pyarrow>=14.0",
+  "PyYAML>=6.0",
+  "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+vision = [
+  "insightface>=0.7.3",
+]
+acoustics = [
+  "pyroomacoustics>=0.7.3",
+]
+dev = [
+  "pytest>=8.0",
+  "ruff>=0.6",
+]
+
+[project.scripts]
+avtse-download-models = "avtse_curator.cli:main_download_models"
+avtse-pilot-audit = "avtse_curator.cli:main_pilot_audit"
+avtse-curate-corpus = "avtse_curator.cli:main_curate_shard"
+avtse-inspect-corpora = "avtse_curator.cli:main_inspect_corpora"
+avtse-verify-e2e = "avtse_curator.cli:main_verify_e2e"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 108
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = ["E501"]
