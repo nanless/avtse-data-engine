@@ -31,6 +31,7 @@ from avtse_curator.dataset.visual_augment import (
     palindrome_loop_frames,
     synthesize_natural_micro_motion_from_closed_frame,
 )
+from avtse_curator.visual.face_lip_bridge import extract_avhubert_lip_from_112
 
 REGIME_QQ = 0  # Target Quiet, Interferer Quiet (pure background noise, GT == 0)
 REGIME_SQ = 1  # Target Speaking, Interferer Quiet (solo target + noise)
@@ -353,6 +354,10 @@ def collate_avtse_batch(batch: Sequence[Mapping[str, Any]]) -> dict[str, torch.T
         "mixture_audio": mix_b,
         "target_audio": tar_b,
         "target_video": vid_b,
+        "target_lip_avhubert": extract_avhubert_lip_from_112(
+            vid_b,
+            zero_padded_frames=(torch.arange(max_frames).unsqueeze(0) < valid_f.unsqueeze(1)),
+        ),
         "target_pvad": pvad_b,
         "regime_25hz": reg_b,
         "visual_occluded_25hz": occ_b,

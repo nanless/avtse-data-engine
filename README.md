@@ -258,7 +258,8 @@ criterion = SilenceAwareAVTSELoss(
 for batch in loader:
     mix_audio = batch["mixture_audio"].cuda()         # (B, T_samples) 完整带噪多人混合音频
     tar_audio = batch["target_audio"].cuda()          # (B, T_samples) 有声段为直达+早期反射干声，静音段严格为 0
-    tar_video = batch["target_video"].cuda()          # (B, T_frames, 3, 112, 112) 全长 25fps RGB 人脸流
+    tar_video = batch["target_video"].cuda()          # (B, T_frames, 3, 112, 112) 全长 25fps 对齐全脸 RGB 流
+    tar_lip88 = batch["target_lip_avhubert"].cuda()   # (B, 1, T_frames, 88, 88) 原位派生的 AV-HuBERT 标准灰度嘴唇流
     tar_pvad = batch["target_pvad"].cuda()            # (B, T_frames) 25Hz 帧级发声真值标签 (0 或 1)
     valid_f = batch["valid_frames_25hz"].cuda()
 
