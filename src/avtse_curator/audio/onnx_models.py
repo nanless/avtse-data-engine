@@ -1,12 +1,12 @@
 """Production CUDA/CPU ONNX audio model suite for AV-TSE curation.
 
 Wraps the four core server-verified ONNX models on `dev_a800_2gpus`:
-  1. `Nemotron3DiarONNX` : 10ms 8-speaker diarizer pooled onto the 25Hz (40ms) video frame grid
-                           to emit exact `P_vad(t)` and `P_ovl(t)` (overlap probability).
-  2. `ReDimNet2PlusONNX` : 192-D unpadded dynamic speaker verification encoder (`>=0.40s` native,
-                           circular-wrap `<0.40s`, zero backwards reflect padding!).
-  3. `BrouhahaONNX`      : 6.0s window acoustic estimator predicting `SNR (dB)` and `C50 (dB)`.
-  4. `DNSMOSP835ONNX`    : Microsoft ITU-T P.835 (`SIG`, `BAK`, `OVRL`) + P.808 quality scorer.
+  1. `Nemotron3Diarizer25Hz` : 10ms 8-speaker diarizer pooled onto the 25Hz (40ms) video frame grid
+                               to emit exact `P_vad(t)` and `P_ovl(t)` (overlap probability).
+  2. `ReDimNet2PlusSV`       : 192-D unpadded dynamic speaker verification encoder (`>=0.40s` native,
+                               circular-wrap `<0.40s`, zero backwards reflect padding!).
+  3. `BrouhahaAcousticsONNX` : 6.0s window acoustic estimator predicting `SNR (dB)` and `C50 (dB)`.
+  4. `DNSMOSP835Scorer`      : Microsoft ITU-T P.835 (`SIG`, `BAK`, `OVRL`) + P.808 quality scorer.
 """
 from __future__ import annotations
 
@@ -64,11 +64,15 @@ def create_ort_session(
 def l2_normalize(x: np.ndarray) -> np.ndarray:
     arr = np.asarray(x, dtype=np.float32)
     if arr.ndim == 1:
+        if not np.all(np.isfinite(arr)):
+            return np.zeros_like(arr)
         n = float(np.linalg.norm(arr))
-        return (arr / n).astype(np.float32) if (np.all(np.isfinite(arr)) and n > 1e-8) else np.zeros_like(arr)
-    norms = np.linalg.norm(arr, axis=1, keepdims=True)
-    valid = np.all(np.isfinite(arr), axis=1, keepdims=True) & (norms > 1e-8)
-    return np.where(valid, arr / np.maximum(norms, 1e-8), 0.0).astype(np.float32)
+        return (arr / n).astype(np.float32) if n > 1e-8 else np.zeros_like(arr)
+    row_finite = np.all(np.isfinite(arr), axis=1, keepdims=True)
+    safe_arr = np.where(row_finite, arr, 0.0)
+    norms = np.linalg.norm(safe_arr, axis=1, keepdims=True)
+    valid = row_finite & (norms > 1e-8)
+    return np.where(valid, safe_arr / np.maximum(norms, 1e-8), 0.0).astype(np.float32)
 
 
 # ==============================================================================
@@ -103,7 +107,7 @@ class Nemotron3Diarizer25Hz:
 
     def _extract_mel(self, wav_16k: np.ndarray) -> tuple[np.ndarray, int]:
         arr = np.ascontiguousarray(np.asarray(wav_16k, dtype=np.float32).reshape(-1))
-        if arr.size == 0:
+        if arr.size == 0 or not np.all(np.isfinite(arr)):
             return np.zeros((1, 1, 128), dtype=np.float32), 0
         x = torch.from_numpy(arr).unsqueeze(0)
         if x.shape[1] > 1:
@@ -161,6 +165,8 @@ class Nemotron3Diarizer25Hz:
 
     def predict_25hz_vad_and_overlap(self, wav_16k: np.ndarray, n_frames_25hz: int) -> tuple[np.ndarray, np.ndarray]:
         """Return `(p_vad_25hz, p_ovl_25hz)` aligned to `n_frames_25hz` video frames (4x10ms each)."""
+        if n_frames_25hz <= 0:
+            return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32)
         probs_10ms = self.predict_10ms_probs(wav_16k)
         target_10ms = n_frames_25hz * 4
         padded = np.zeros((target_10ms, 8), dtype=np.float32)
@@ -254,7 +260,9 @@ class BrouhahaAcousticsONNX:
     def score_clip(self, wav_16k: np.ndarray) -> tuple[float | None, float | None, bool]:
         arr = np.asarray(wav_16k, dtype=np.float32).reshape(-1)
         L = len(arr)
-        if L < 1600:
+        if L < 1600 or not np.all(np.isfinite(arr)):
+            return None, None, False
+        if float(np.sqrt(np.mean(arr.astype(np.float64) ** 2))) < 1e-7:
             return None, None, False
         W = self.WIN_SAMPLES
         if L < W:
@@ -327,15 +335,22 @@ class DNSMOSP835Scorer:
         mel = librosa.feature.melspectrogram(
             y=audio_seg, sr=16000, n_fft=321, hop_length=160, n_mels=120
         )
-        mel_db = (librosa.power_to_db(mel, ref=np.max) + 40.0) / 40.0
+        ref_val = max(float(np.max(mel)), 1e-10)
+        mel_db = (librosa.power_to_db(mel, ref=ref_val) + 40.0) / 40.0
         return mel_db.T.astype(np.float32)
 
     def score_clip(self, wav_16k: np.ndarray) -> DNSMOSScores:
         audio = np.asarray(wav_16k, dtype=np.float32).reshape(-1)
-        if audio.size < 800:
+        if audio.size < 800 or not np.all(np.isfinite(audio)):
             return DNSMOSScores(sig=1.0, bak=1.0, ovrl=1.0, p808=1.0)
-        while len(audio) < self.INPUT_SAMPLES:
-            audio = np.concatenate([audio, audio], axis=0)
+        if float(np.sqrt(np.mean(audio.astype(np.float64) ** 2))) < 1e-7:
+            return DNSMOSScores(sig=1.0, bak=1.0, ovrl=1.0, p808=1.0)
+
+        # Exact single-window circular tile for <9.01s clips (eliminates up to 9x redundant hop evaluations
+        # and avoids over-counting circular wrap boundary seams on 4.5s-9.0s clips).
+        if len(audio) < self.INPUT_SAMPLES:
+            reps = (self.INPUT_SAMPLES + len(audio) - 1) // len(audio)
+            audio = np.ascontiguousarray(np.tile(audio, reps)[: self.INPUT_SAMPLES], dtype=np.float32)
 
         hop = 16000
         n_hops = max(1, int(math.floor(len(audio) / 16000.0 - 9.01)) + 1)
@@ -353,6 +368,9 @@ class DNSMOSP835Scorer:
             if self.p808_sess is not None:
                 m808 = self._p808_melspec(seg[:-160])[None, :, :]
                 p808s.append(float(self.p808_sess.run(None, {self.p808_in: m808})[0][0][0]))
+
+        if not sigs:
+            return DNSMOSScores(sig=1.0, bak=1.0, ovrl=1.0, p808=1.0)
 
         return DNSMOSScores(
             sig=round(float(np.clip(np.mean(sigs), 1.0, 5.0)), 3),

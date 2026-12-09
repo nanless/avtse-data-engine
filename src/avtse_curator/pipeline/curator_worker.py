@@ -1,17 +1,17 @@
 """Multi-Corpus GPU Curation Engine (`AVSpeech`, `VoxCeleb2`, `LRS3`, `CANDOR`, `RoomReader`, `JSONL`).
 
-Executes the unified 25Hz Tri-Modal Joint Arbitration FSM + 5-Stage Clean Target Admission Funnel
-across ANY dataset implementing `BaseCorpusAdapter`, committing Zstd-compressed Parquet manifests +
-optional curated asset packs (`112x112` RGB face video + dry vocal WAV + authentic State-B silent
-face negative spans) + SHA-256 `.done.json` receipts.
+Executes the unified 25Hz Tri-Modal Joint Arbitration FSM + 5-Stage Clean Target Admission Funnel,
+isolating pure contiguous `STATE_A_CLEAN` spans for target voice assets while segregating `State B`
+negative face pools into dedicated `.neg.npz` files (preventing rejected noisy audio from ever
+contaminating `CleanSpeechClipItem` training pools).
 """
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import json
-import time
-from collections import Counter
 from pathlib import Path
+import time
 from typing import Any
 
 import numpy as np
@@ -31,12 +31,12 @@ from avtse_curator.io.corpus_adapters import (
     BaseCorpusAdapter,
     DirectoryVideoCorpusAdapter,
     JSONLManifestCorpusAdapter,
+    LongFormDialogCorpusAdapter,
 )
 from avtse_curator.io.tos_conformed import DecodedAVClip
 from avtse_curator.pipeline.quality_gates import evaluate_five_stage_clean_gates
 from avtse_curator.pipeline.state_machine import (
     STATE_A_CLEAN,
-    STATE_A_OVERLAP,
     STATE_B_HARD_MOTION,
     STATE_B_HARD_STILL,
     STATE_B_STATIC,
@@ -86,6 +86,8 @@ class MultiCorpusAVTSECurator:
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         T = clip.num_frames
+        spf = 640
+        resolved_gid = group_id or clip.youtube_id
 
         # 1. Anchor-locked multi-face tracking + Viterbi anti-swap trajectory decoding
         tracked = track_target_and_competitors(
@@ -117,7 +119,7 @@ class MultiCorpusAVTSECurator:
 
         # 5. Two-pass platinum voiceprint self-enrollment + 25Hz sliding trajectory
         fsm_cfg = self.cfg.get("arbitration_fsm", {})
-        s_sv_25hz, target_vp, plat_ok, min_clean_sv = compute_two_pass_voiceprint_trajectory(
+        s_sv_25hz, target_vp, plat_ok, prelim_min_sv = compute_two_pass_voiceprint_trajectory(
             clip.audio_16k,
             self.sv_model,
             m_vis=vis_track.target_present,
@@ -140,23 +142,35 @@ class MultiCorpusAVTSECurator:
             lip_motion_energy=vis_track.lip_motion_energy,
             fsm_cfg=fsm_cfg,
             platinum_enrolled=plat_ok,
-            min_clean_sliding_sv=min_clean_sv,
+            min_clean_sliding_sv=prelim_min_sv,
             target_voiceprint=target_vp,
         )
 
-        # 7. 5-Stage Acoustic Quality & Single-Speaker Dry Vocal Admission Funnel
-        br_snr, br_c50, br_ok = self.brouhaha.score_clip(clip.audio_16k)
-        dns_scores = self.dnsmos.score_clip(clip.audio_16k)
-        ovl_ratio = float(np.mean(p_ovl_25hz >= 0.25))
-
-        speech_mask = (fsm_res.frame_states == STATE_A_CLEAN) | (fsm_res.frame_states == STATE_A_OVERLAP)
+        # 7. Extract longest contiguous STATE_A_CLEAN span & evaluate 5-Stage Gates strictly on that span!
+        clean_f0, clean_f1 = fsm_res.best_clean_span
+        best_span_frames = clean_f1 - clean_f0
+        total_clean_a_frames = int(np.sum(fsm_res.frame_states == STATE_A_CLEAN))
         min_face_r = float(self.cfg.get("visual.min_valid_face_ratio", 0.85))
 
-        decision, curated_audio = evaluate_five_stage_clean_gates(
-            clip.audio_16k,
-            speech_mask_25hz=speech_mask,
+        if best_span_frames >= 30:
+            eval_audio = clip.audio_16k[clean_f0 * spf : clean_f1 * spf]
+            eval_mask = np.ones(best_span_frames, dtype=bool)
+            ovl_ratio = float(np.mean(p_ovl_25hz[clean_f0:clean_f1] >= 0.25))
+            span_face_ratio = float(np.mean(tracked.target_present[clean_f0:clean_f1]))
+        else:
+            eval_audio = clip.audio_16k
+            eval_mask = fsm_res.frame_states == STATE_A_CLEAN
+            ovl_ratio = float(np.mean(p_ovl_25hz >= 0.25))
+            span_face_ratio = tracked.valid_face_ratio
+
+        br_snr, br_c50, br_ok = self.brouhaha.score_clip(eval_audio)
+        dns_scores = self.dnsmos.score_clip(eval_audio)
+
+        decision, curated_span_audio = evaluate_five_stage_clean_gates(
+            eval_audio,
+            speech_mask_25hz=eval_mask,
             overlap_ratio=ovl_ratio,
-            min_sliding_sv_cos=min_clean_sv,
+            min_sliding_sv_cos=fsm_res.min_clean_sliding_sv,
             brouhaha_snr_db=br_snr if br_ok else None,
             brouhaha_c50_db=br_c50 if br_ok else None,
             dnsmos=dns_scores,
@@ -164,52 +178,70 @@ class MultiCorpusAVTSECurator:
             sv_embedder=self.sv_model,
         )
 
-        clean_a_frames = int(np.sum(fsm_res.frame_states == STATE_A_CLEAN))
         if decision.tier in ("TIER_GOLD", "TIER_SILVER"):
-            if tracked.valid_face_ratio < min_face_r:
+            if best_span_frames < 30:
                 decision.tier = "REJECTED"
-                decision.reject_reasons.append(f"face_ratio<{min_face_r}({tracked.valid_face_ratio:.3f})")
-            elif clean_a_frames < 30:
+                decision.reject_reasons.append(f"contiguous_state_a_clean_frames<30({best_span_frames})")
+            elif span_face_ratio < min_face_r:
                 decision.tier = "REJECTED"
-                decision.reject_reasons.append(f"state_a_clean_frames<30({clean_a_frames})")
+                decision.reject_reasons.append(f"face_ratio<{min_face_r}({span_face_ratio:.3f})")
 
-        neg_b_frames = int(
-            np.sum(
-                np.isin(
-                    fsm_res.frame_states,
-                    [STATE_B_STATIC, STATE_B_HARD_STILL, STATE_B_HARD_MOTION],
-                )
-            )
+        neg_mask = np.isin(
+            fsm_res.frame_states,
+            [STATE_B_STATIC, STATE_B_HARD_STILL, STATE_B_HARD_MOTION],
         )
+        neg_b_frames = int(np.sum(neg_mask))
         has_hard_motion_neg = bool(np.sum(fsm_res.frame_states == STATE_B_HARD_MOTION) >= 5)
         has_usable_neg_span = bool(neg_b_frames >= 10)
 
         asset_rel_path: str | None = None
-        if save_assets_dir is not None and (decision.tier in ("TIER_GOLD", "TIER_SILVER") or has_usable_neg_span):
+        if save_assets_dir is not None:
             safe_name = f"{corpus_name}__{clip.clip_key.replace('/', '__')}"
-            save_assets_dir.mkdir(parents=True, exist_ok=True)
-            npz_p = save_assets_dir / f"{safe_name}.npz"
-            wav_p = save_assets_dir / f"{safe_name}.target.wav"
-            sf.write(str(wav_p), curated_audio, 16000, subtype="PCM_16")
-            np.savez_compressed(
-                str(npz_p),
-                face_rgb=vis_track.face_rgb,
-                frame_states=fsm_res.frame_states,
-                target_present=vis_track.target_present,
-                mar_curve=vis_track.mar_curve,
-                voiceprint=target_vp,
-            )
-            asset_rel_path = str(npz_p.name)
+            if decision.tier in ("TIER_GOLD", "TIER_SILVER"):
+                # Save ONLY the 100% pure STATE_A_CLEAN span into .npz + .target.wav!
+                save_assets_dir.mkdir(parents=True, exist_ok=True)
+                npz_p = save_assets_dir / f"{safe_name}.npz"
+                wav_p = save_assets_dir / f"{safe_name}.target.wav"
+                sf.write(str(wav_p), curated_span_audio, 16000, subtype="PCM_16")
+                np.savez_compressed(
+                    str(npz_p),
+                    is_clean_target=np.array(True),
+                    group_id=np.array(resolved_gid),
+                    face_rgb=vis_track.face_rgb[clean_f0:clean_f1],
+                    silent_face_rgb=vis_track.face_rgb[neg_mask] if has_usable_neg_span else np.zeros((0, 112, 112, 3), dtype=np.uint8),
+                    frame_states=fsm_res.frame_states[clean_f0:clean_f1],
+                    full_frame_states=fsm_res.frame_states,
+                    target_present=vis_track.target_present[clean_f0:clean_f1],
+                    mar_curve=vis_track.mar_curve[clean_f0:clean_f1],
+                    voiceprint=target_vp,
+                )
+                asset_rel_path = str(npz_p.name)
+            elif has_usable_neg_span:
+                # Save negative-only State-B face clip WITHOUT .target.wav so rejected audio never leaks!
+                save_assets_dir.mkdir(parents=True, exist_ok=True)
+                neg_p = save_assets_dir / f"{safe_name}.neg.npz"
+                np.savez_compressed(
+                    str(neg_p),
+                    is_clean_target=np.array(False),
+                    group_id=np.array(resolved_gid),
+                    silent_face_rgb=vis_track.face_rgb[neg_mask],
+                    frame_states=fsm_res.frame_states[neg_mask],
+                    voiceprint=target_vp,
+                )
+                asset_rel_path = str(neg_p.name)
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return {
             "corpus": corpus_name,
             "clip_key": clip.clip_key,
-            "group_id": group_id or clip.youtube_id,
+            "group_id": resolved_gid,
             "start_sec": clip.start_sec,
             "end_sec": clip.end_sec,
             "duration_s": round(clip.duration_s, 3),
             "num_frames_25hz": T,
+            "clean_span_start_frame": int(clean_f0),
+            "clean_span_end_frame": int(clean_f1),
+            "clean_span_sec": round(best_span_frames / 25.0, 3),
             "anchor_found": anchor_xy_norm is not None,
             "anchor_norm_dist": tracked.anchor_norm_dist,
             "face_detector_backend": self.face_detector.backend,
@@ -221,7 +253,7 @@ class MultiCorpusAVTSECurator:
             "reject_reasons_json": json.dumps(decision.reject_reasons, ensure_ascii=False),
             "has_usable_negative_span": has_usable_neg_span,
             "has_hard_lip_motion_negative": has_hard_motion_neg,
-            "state_a_clean_sec": round(clean_a_frames / 25.0, 3),
+            "state_a_clean_sec": round(total_clean_a_frames / 25.0, 3),
             "state_b_negative_sec": round(neg_b_frames / 25.0, 3),
             "state_ratios_json": json.dumps(fsm_res.state_ratios, ensure_ascii=False),
             "spans_json": json.dumps([s.to_dict() for s in fsm_res.spans], ensure_ascii=False),
@@ -244,7 +276,6 @@ class MultiCorpusAVTSECurator:
         }
 
 
-# Backward-compatible alias
 AVSpeechCuratorEngine = MultiCorpusAVTSECurator
 
 
@@ -257,12 +288,20 @@ def run_adapter_curation(
     out_dir: str | Path,
     device_id: int = 0,
     save_curated_assets: bool = False,
+    skip_if_done: bool = False,
 ) -> dict[str, Any]:
-    """Run full GPU curation over ANY `BaseCorpusAdapter` and emit Zstd Parquet + `.done.json`."""
-    t_start = time.perf_counter()
+    """Run full GPU curation over ANY `BaseCorpusAdapter` with atomic Parquet commit & resume support."""
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
+    done_path = out_p / f"{shard_label}.done.json"
+    parquet_path = out_p / f"{shard_label}.curated.parquet"
 
+    if skip_if_done and done_path.is_file() and parquet_path.is_file():
+        prev = json.loads(done_path.read_text(encoding="utf-8"))
+        if prev.get("parquet_sha256") == hashlib.sha256(parquet_path.read_bytes()).hexdigest():
+            return prev
+
+    t_start = time.perf_counter()
     items = adapter.list_items(max_items=max_clips)
     engine = MultiCorpusAVTSECurator(cfg, device_id=device_id)
     assets_dir = (out_p / "assets" / shard_label) if save_curated_assets else None
@@ -287,10 +326,11 @@ def run_adapter_curation(
             except Exception as exc:
                 errors.append({"item_key": spec.item_key, "error": repr(exc)})
 
-    parquet_path = out_p / f"{shard_label}.curated.parquet"
     if rows:
+        tmp_pq = out_p / f".{shard_label}.curated.parquet.tmp"
         table = pa.Table.from_pylist(rows)
-        pq.write_table(table, str(parquet_path), compression="zstd")
+        pq.write_table(table, str(tmp_pq), compression="zstd")
+        tmp_pq.replace(parquet_path)
         pq_sha256 = hashlib.sha256(parquet_path.read_bytes()).hexdigest()
     else:
         pq_sha256 = ""
@@ -319,8 +359,9 @@ def run_adapter_curation(
         "elapsed_sec": round(time.perf_counter() - t_start, 2),
         "errors_sample": errors[:10],
     }
-    done_path = out_p / f"{shard_label}.done.json"
-    done_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp_done = out_p / f".{shard_label}.done.json.tmp"
+    tmp_done.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp_done.replace(done_path)
     return summary
 
 
@@ -332,6 +373,7 @@ def run_volume_curation(
     out_dir: str | Path,
     device_id: int = 0,
     save_curated_assets: bool = False,
+    skip_if_done: bool = False,
 ) -> dict[str, Any]:
     """Convenience runner for AVSpeech `conformed` cold-storage tar volumes."""
     adapter = AVSpeechConformedAdapter(
@@ -349,6 +391,7 @@ def run_volume_curation(
         out_dir=out_dir,
         device_id=device_id,
         save_curated_assets=save_curated_assets,
+        skip_if_done=skip_if_done,
     )
 
 
@@ -360,7 +403,7 @@ def build_corpus_adapter(
     source_path: str | None = None,
     volume_label: str = "test-00-07",
 ) -> BaseCorpusAdapter:
-    """Factory creating the right `BaseCorpusAdapter` for AVSpeech, VoxCeleb2, LRS3, CANDOR, or JSONL."""
+    """Factory creating the right `BaseCorpusAdapter` for AVSpeech, VoxCeleb2, CANDOR, or JSONL."""
     shm_d = cfg.get("paths.shm_staging_dir", "/dev/shm/avtse_engine_work")
     if corpus_type == "avspeech_conformed":
         return AVSpeechConformedAdapter(
@@ -374,6 +417,10 @@ def build_corpus_adapter(
         if not source_path:
             raise ValueError("--source-path is required for --corpus-type directory_tree")
         return DirectoryVideoCorpusAdapter(source_path, corpus_name=corpus_name, shm_dir=shm_d)
+    if corpus_type == "longform_dialog":
+        if not source_path:
+            raise ValueError("--source-path is required for --corpus-type longform_dialog")
+        return LongFormDialogCorpusAdapter(source_path, corpus_name=corpus_name, shm_dir=shm_d)
     if corpus_type == "jsonl_manifest":
         if not source_path:
             raise ValueError("--source-path is required for --corpus-type jsonl_manifest")

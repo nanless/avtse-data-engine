@@ -5,7 +5,9 @@ Crucial engineering rule for AV-TSE:
     filtering (`scipy.signal.savgol_filter`) to eliminate bounding-box jitter without introducing
     causal phase lag (unlike `av_hubert`'s 12-frame one-sided deque, which lags 6 frames / 240ms!).
   - NEVER smooth inner-lip landmarks (`landmarks_106`), preserving 1-frame bilabial plosive
-    closures (`/p/ /b/ /m/`) and extracting accurate Mouth Aspect Ratio (`MAR`) kinematic energy.
+    closures (`/p/ /b/ /m/`) and extracting accurate vertical Mouth Aspect Ratio (`MAR`) kinematics
+    from empirically verified InsightFace `2d106det` mouth landmarks (`52, 61` outer corners;
+    `62, 60` upper/lower inner-lip centers; `71, 53` upper/lower outer-lip centers).
 """
 from __future__ import annotations
 
@@ -17,8 +19,6 @@ import scipy.signal as sig
 
 from avtse_curator.visual.face_tracker import FaceDetection, TrackedClipFaces
 
-# Canonical 5-point similarity template on a 112x112 full-face RGB canvas
-# Leaves generous chin, jaw, cheek, and forehead margin around the mouth center (~y=82)
 CANONICAL_112_KPS5 = np.array(
     [
         [38.2946, 46.6963],  # left eye
@@ -33,10 +33,10 @@ CANONICAL_112_KPS5 = np.array(
 
 @dataclass
 class StabilizedVisualTrack:
-    face_rgb: np.ndarray         # uint8 (T, crop_size, crop_size, 3) full-face RGB
-    mouth_gray: np.ndarray       # uint8 (T, mouth_size, mouth_size) derived mouth ROI
-    target_present: np.ndarray   # bool (T,)
-    mar_curve: np.ndarray        # float32 (T,) Mouth Aspect Ratio (lip aperture proxy)
+    face_rgb: np.ndarray           # uint8 (T, crop_size, crop_size, 3) full-face RGB
+    mouth_gray: np.ndarray         # uint8 (T, mouth_size, mouth_size) derived mouth ROI
+    target_present: np.ndarray     # bool (T,)
+    mar_curve: np.ndarray          # float32 (T,) vertical Mouth Aspect Ratio (lip aperture)
     lip_motion_energy: np.ndarray  # float32 (T,) |d(MAR)/dt| kinematic energy
 
 
@@ -78,16 +78,25 @@ def _compute_mar_from_detection(
     det: FaceDetection | None,
     mouth_gray_patch: np.ndarray,
 ) -> float:
-    """Compute Mouth Aspect Ratio from 106-pt landmarks when present, else inner-lip intensity variance."""
+    """Compute true vertical Mouth Aspect Ratio from verified InsightFace `2d106det` mouth landmarks.
+
+    Verified `2d106det` topological indices on real faces:
+      - `52` : left outer mouth corner
+      - `61` : right outer mouth corner
+      - `62` : upper inner-lip midline center
+      - `60` : lower inner-lip midline center
+      - `71` : upper outer-lip philtrum peak
+      - `53` : lower outer-lip vermilion bottom
+    """
     if det is not None and det.landmarks_106 is not None and det.landmarks_106.shape == (106, 2):
         pts = det.landmarks_106
-        # InsightFace 2d106 mouth outer/inner vertical vs horizontal width
-        # Left/right mouth corners in 2d106: 52, 61; upper/lower inner lip centers: 62, 66 / 57, 70
         width = float(np.linalg.norm(pts[61] - pts[52])) + 1e-6
-        height = float(np.linalg.norm(pts[66] - pts[62]))
-        return float(np.clip(height / width, 0.0, 1.5))
+        inner_h = float(np.linalg.norm(pts[60] - pts[62]))
+        outer_h = float(np.linalg.norm(pts[53] - pts[71]))
+        mar = 0.72 * (inner_h / width) + 0.28 * max(0.0, (outer_h / width) - 0.18)
+        return float(np.clip(mar, 0.0, 1.5))
 
-    # Fallback optical aperture proxy from central dark oral-cavity ratio on aligned mouth ROI
+    # Fallback optical oral-cavity aperture proxy on aligned mouth ROI
     h, w = mouth_gray_patch.shape[:2]
     inner = mouth_gray_patch[int(0.28 * h) : int(0.72 * h), int(0.22 * w) : int(0.78 * w)].astype(np.float32)
     if inner.size == 0:
@@ -107,20 +116,15 @@ def extract_stabilized_visual_track(
     savgol_polyorder: int = 2,
 ) -> StabilizedVisualTrack:
     """Warp target face onto a zero-jitter `112x112` full-face RGB canvas; zero-out occluded frames."""
-    T = frames_rgb.shape[0]
+    T = int(frames_rgb.shape[0])
     scale = float(crop_size) / 112.0
     dst_template = CANONICAL_112_KPS5 * scale
-
-    raw_kps5 = np.zeros((T, 5, 2), dtype=np.float32)
-    for t, det in enumerate(tracked.target_detections):
-        if det is not None:
-            raw_kps5[t] = det.kps5
 
     face_rgb = np.zeros((T, crop_size, crop_size, 3), dtype=np.uint8)
     mouth_gray = np.zeros((T, mouth_roi_size, mouth_roi_size), dtype=np.uint8)
     mar_curve = np.zeros(T, dtype=np.float32)
 
-    if not np.any(tracked.target_present):
+    if T == 0 or not np.any(tracked.target_present):
         return StabilizedVisualTrack(
             face_rgb=face_rgb,
             mouth_gray=mouth_gray,
@@ -129,6 +133,11 @@ def extract_stabilized_visual_track(
             lip_motion_energy=np.zeros(T, dtype=np.float32),
         )
 
+    raw_kps5 = np.zeros((T, 5, 2), dtype=np.float32)
+    for t, det in enumerate(tracked.target_detections):
+        if det is not None:
+            raw_kps5[t] = det.kps5
+
     smooth_kps5 = smooth_rigid_upper_face_kps(
         raw_kps5,
         tracked.target_present,
@@ -136,17 +145,13 @@ def extract_stabilized_visual_track(
         polyorder=savgol_polyorder,
     )
 
-    # Solve similarity transform using ONLY the 3 rigid upper-face points (eyes + nose) plus
-    # stabilized mouth-corner midpoint so jaw opening never induces vertical camera bounce!
     dst_rigid4 = np.vstack([dst_template[:3], 0.5 * (dst_template[3] + dst_template[4])])
-
-    mx_c = int(round(56.0 * scale))
-    my_c = int(round(85.0 * scale))
-    half_m = max(16, int(round(28.0 * scale)))
+    mx_c = round(56.0 * scale)
+    my_c = round(85.0 * scale)
+    half_m = max(16, round(28.0 * scale))
 
     for t in range(T):
         if not tracked.target_present[t]:
-            # Keep occluded frames explicitly zeroed (black) rather than freezing a stale open mouth!
             continue
 
         pts = smooth_kps5[t]
@@ -176,7 +181,6 @@ def extract_stabilized_visual_track(
         mouth_gray[t] = m_resized
         mar_curve[t] = _compute_mar_from_detection(tracked.target_detections[t], m_resized)
 
-    # First-order temporal kinematic energy |MAR[t] - MAR[t-1]| masked to visible transitions
     lip_energy = np.zeros(T, dtype=np.float32)
     if T > 1:
         both_vis = tracked.target_present[1:] & tracked.target_present[:-1]

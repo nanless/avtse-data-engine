@@ -1,14 +1,12 @@
 """Shared-Room Multi-Source Impulse Response (RIR) Simulator & Early-Reflection Target Splitter.
 
-Implements the physical linearity rule verified in ICASSP 2026 URGENT & SLT 2026 REAL-TSE:
-  - Both target speaker and co-located interfering talkers are convolved with room impulse responses
-    from the same simulated 3D enclosure (`RT60 in [0.15s, 0.70s]`) using `pyroomacoustics` Image
-    Source Method (with an exact analytical Sabine decaying multi-tap fallback if `pyroomacoustics`
-    is absent).
-  - The supervised training target `y_target(t)` is strictly defined as **direct path + first 50 ms
-    early reflections** (`h_target[:t_direct + 50ms] * s_target`), NEVER an unaligned dry signal or
-    post-denoised waveform — eliminating propagation-delay phase mismatch and preserving natural
-    timbre while teaching the network to strip all late reverberation tails (`> 50 ms`)!
+Fixes two subtle acoustic-visual alignment & loudness bugs in RIR convolution:
+  1. Bounds direct-path arrival delay to `<= 32` samples (`2.0 ms`) by trimming excess pre-arrival
+     air-propagation dead-time on `target_rir_full` & `target_rir_early`, preventing uncompensated
+     20-30ms acoustic lag relative to 25fps lip frames while preserving exact inter-reflection spacing.
+  2. Normalizes both `target_rir_full` and `target_rir_early` by `||target_rir_early||_2` so the
+     supervised target `y_target = h_early * s_dry` retains consistent physical energy (`0 dB` gain
+     reference) across varying room dimensions and `RT60` values.
 """
 from __future__ import annotations
 
@@ -22,8 +20,30 @@ import scipy.signal as sig
 class RoomRIRBundle:
     rt60_s: float
     target_rir_full: np.ndarray    # float32 (L_rir,)
-    target_rir_early: np.ndarray   # float32 (L_early,) truncated at direct_idx + 50ms
+    target_rir_early: np.ndarray   # float32 (L_rir,) zeroed after direct_idx + early_ms
     interferer_rirs: list[np.ndarray]
+
+
+def _align_and_split_target_rir(
+    raw_rir: np.ndarray,
+    *,
+    early_samps: int,
+    max_direct_lead_samps: int = 32,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Bound pre-direct propagation dead-time to `<= 2ms` and normalize to unit early-reflection L2 norm."""
+    h = np.asarray(raw_rir, dtype=np.float64).reshape(-1)
+    direct_idx = int(np.argmax(np.abs(h)))
+    if direct_idx > max_direct_lead_samps:
+        trim = direct_idx - max_direct_lead_samps
+        h = h[trim:]
+        direct_idx = max_direct_lead_samps
+
+    h_early = np.zeros_like(h)
+    end_e = min(len(h), direct_idx + int(early_samps))
+    h_early[:end_e] = h[:end_e]
+
+    early_norm = max(float(np.linalg.norm(h_early)), 1e-8)
+    return (h / early_norm).astype(np.float32), (h_early / early_norm).astype(np.float32)
 
 
 def _analytical_room_rir(
@@ -34,39 +54,32 @@ def _analytical_room_rir(
     early_ms: float = 50.0,
 ) -> RoomRIRBundle:
     """Fast deterministic Sabine decaying image-tap RIR generator when `pyroomacoustics` is absent."""
-    rir_len = max(int(round(rt60_s * sr)), int(0.12 * sr))
-    early_samps = int(round(early_ms * 1e-3 * sr))
+    rir_len = max(round(rt60_s * sr), int(0.12 * sr))
+    early_samps = round(early_ms * 1e-3 * sr)
 
-    def _make_one(dist_m: float) -> tuple[np.ndarray, int]:
-        d_idx = max(16, int(round((dist_m / 343.0) * sr)))
+    def _make_raw(dist_m: float) -> np.ndarray:
+        d_idx = max(16, round((dist_m / 343.0) * sr))
         h = np.zeros(rir_len + d_idx, dtype=np.float64)
         h[d_idx] = 1.0
-        # Discrete early wall reflections in [3ms, 45ms]
         n_early = int(rng.integers(8, 16))
         for _ in range(n_early):
             off = int(rng.integers(int(0.003 * sr), max(int(0.004 * sr), early_samps)))
             att = float(rng.uniform(0.12, 0.45)) * (1.0 if rng.random() > 0.5 else -1.0)
             if d_idx + off < len(h):
                 h[d_idx + off] += att * np.exp(-6.9078 * (off / sr) / max(rt60_s, 0.08))
-        # Diffuse exponential reverberant tail (-60 dB at rt60_s: exp(-6.9078 * t / RT60))
         t_tail = np.arange(len(h) - d_idx, dtype=np.float64) / float(sr)
         decay = 0.08 * np.exp(-6.9078 * t_tail / max(rt60_s, 0.08))
         tail_noise = rng.standard_normal(len(t_tail)) * decay
         tail_noise[0] = 0.0
         h[d_idx:] += tail_noise
-        h /= max(float(np.linalg.norm(h)), 1e-8)
-        return h.astype(np.float32), d_idx
+        return h
 
-    t_dist = float(rng.uniform(0.8, 2.5))
-    h_tar, d_tar = _make_one(t_dist)
-    h_early = np.zeros_like(h_tar)
-    end_e = min(len(h_tar), d_tar + early_samps)
-    h_early[:end_e] = h_tar[:end_e]
-
+    h_tar, h_early = _align_and_split_target_rir(_make_raw(float(rng.uniform(0.8, 2.5))), early_samps=early_samps)
     interfs: list[np.ndarray] = []
     for _ in range(n_interferers):
-        h_i, _ = _make_one(float(rng.uniform(1.0, 3.8)))
-        interfs.append(h_i)
+        ri = _make_raw(float(rng.uniform(1.0, 3.8)))
+        ri /= max(float(np.linalg.norm(ri)), 1e-8)
+        interfs.append(ri.astype(np.float32))
 
     return RoomRIRBundle(
         rt60_s=round(rt60_s, 3),
@@ -86,7 +99,7 @@ def sample_shared_room_rirs(
 ) -> RoomRIRBundle:
     """Simulate a 3D shoebox room via `pyroomacoustics` ISM and split direct + 50ms early target RIR."""
     rt60 = float(rng.uniform(float(rt60_range_s[0]), float(rt60_range_s[1])))
-    early_samps = int(round(float(early_reflection_ms) * 1e-3 * sr))
+    early_samps = round(float(early_reflection_ms) * 1e-3 * sr)
 
     try:
         import pyroomacoustics as pra
@@ -113,7 +126,6 @@ def sample_shared_room_rirs(
         )
         room.add_microphone_array(mic_loc[:, None])
 
-        # Target source + interferer sources in the same physical enclosure
         for _ in range(1 + int(n_interferers)):
             src_loc = [
                 float(rng.uniform(0.6, room_dim[0] - 0.6)),
@@ -124,14 +136,7 @@ def sample_shared_room_rirs(
 
         room.compute_rir()
         rirs = [np.asarray(room.rir[0][k], dtype=np.float32) for k in range(1 + int(n_interferers))]
-        # Normalize RIR energy relative to target direct+early energy so mixture SIR/SNR stays exact
-        norm0 = max(float(np.linalg.norm(rirs[0])), 1e-8)
-        h_tar = (rirs[0] / norm0).astype(np.float32)
-        direct_idx = int(np.argmax(np.abs(h_tar)))
-        h_early = np.zeros_like(h_tar)
-        end_e = min(len(h_tar), direct_idx + early_samps)
-        h_early[:end_e] = h_tar[:end_e]
-
+        h_tar, h_early = _align_and_split_target_rir(rirs[0], early_samps=early_samps)
         h_interfs = [
             (r / max(float(np.linalg.norm(r)), 1e-8)).astype(np.float32)
             for r in rirs[1:]

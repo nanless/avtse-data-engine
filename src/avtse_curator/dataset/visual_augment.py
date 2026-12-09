@@ -53,6 +53,8 @@ def synthesize_natural_micro_motion_from_closed_frame(
     """Fallback when no separate `State B` clip exists for a speaker: apply smooth low-frequency
     head sway (`+-1.8 px`, `+-1.4 deg`), periodic blink darkening, and sensor shot noise so `dV/dt != 0`.
     """
+    if target_len <= 0:
+        return np.empty((0, *base_frame_rgb.shape), dtype=np.uint8)
     H, W, C = base_frame_rgb.shape
     out = np.empty((target_len, H, W, C), dtype=np.uint8)
     t_axis = np.arange(target_len, dtype=np.float64) / 25.0
@@ -81,14 +83,14 @@ def apply_global_av_micro_jitter(
     """Shift visual stream by `offset_frames in [-3, +3]` (`+-120ms @ 25fps`) with edge padding.
 
     Audio waveform & target ground-truth timeline remain 100% untouched so the separator learns
-    invariance to real-world camera/Bluetooth/container A/V offsets.
+    invariance to real-world camera/Bluetooth/container A/V offsets. Always returns a fresh copy.
     """
     k = int(offset_frames)
     if k == 0 or len(video_frames) == 0:
-        return video_frames
+        return video_frames.copy()
     T = len(video_frames)
     if abs(k) >= T:
-        return video_frames.copy()
+        return np.repeat(video_frames[:1] if k > 0 else video_frames[-1:], T, axis=0)
     if k > 0:
         pad = np.repeat(video_frames[:1], k, axis=0)
         return np.concatenate([pad, video_frames[: T - k]], axis=0)
@@ -105,10 +107,10 @@ def apply_piecewise_freeze_and_catchup(
 ) -> np.ndarray:
     """Simulate real streaming packet-stall & catch-up (`k` frozen frames -> jump ahead `k` frames)."""
     T = len(video_frames)
-    k = min(int(freeze_len_frames), T // 4)
-    if k < 2 or T < 25:
-        return video_frames
     out = video_frames.copy()
+    k = min(int(freeze_len_frames), T // 4)
+    if k < 2 or T < 12 or (T - k - 1) <= 2:
+        return out
     st = int(rng.integers(2, T - k - 1))
     out[st : st + k] = out[st : st + 1]
     return out
@@ -122,7 +124,7 @@ def apply_natural_lip_occlusion_or_dropout(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Occlude mouth region (mic/hand/cup proxy) or drop full frames on a random sub-span.
 
-    crucially applied ORTHOGONALLY to target speech (`SQ`/`SS` as well as `QS`/`QQ`) so the network
+    Crucially applied ORTHOGONALLY to target speech (`SQ`/`SS` as well as `QS`/`QQ`) so the network
     must fall back on anchored voiceprint momentum when the speaker's mouth is covered!
 
     Returns:
@@ -139,8 +141,10 @@ def apply_natural_lip_occlusion_or_dropout(
         occ_mask[:] = True
         return out, occ_mask
 
-    span_len = int(rng.integers(max(5, T // 8), max(6, T // 2)))
-    st = int(rng.integers(0, max(1, T - span_len)))
+    max_span = max(1, T // 2)
+    min_span = min(max(1, T // 8), max_span)
+    span_len = int(rng.integers(min_span, max_span + 1))
+    st = int(rng.integers(0, max(1, T - span_len + 1)))
     ed = min(T, st + span_len)
     occ_mask[st:ed] = True
 

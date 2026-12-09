@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
+import zipfile
 
 import numpy as np
 import torch
-import torch.nn as nn
+from torch import nn
 from torch.utils.data import DataLoader
 
 from avtse_curator.config import load_config
@@ -52,9 +54,6 @@ def main_download_models() -> None:
             missing_req.append(k)
 
     if args.fetch_insightface:
-        import os
-        import zipfile
-
         root = cfg.model_path("insightface_root")
         pack_dir = root / "models" / "buffalo_l"
         pack_dir.mkdir(parents=True, exist_ok=True)
@@ -77,7 +76,12 @@ def main_download_models() -> None:
 
         from insightface.app import FaceAnalysis
 
-        fa = FaceAnalysis(name="buffalo_l", root=str(root), providers=["CPUExecutionProvider"])
+        fa = FaceAnalysis(
+            name="buffalo_l",
+            root=str(root),
+            allowed_modules=["detection", "recognition", "landmark_2d_106"],
+            providers=["CPUExecutionProvider"],
+        )
         fa.prepare(ctx_id=-1, det_size=(320, 320))
         print(f"  insightface_buffalo_l  : OK -> {pack_dir}")
 
@@ -108,21 +112,22 @@ def main_inspect_corpora() -> None:
 
 
 def main_pilot_audit() -> None:
-    """Run a pilot curation benchmark on real clips and emit a detailed Markdown + JSON receipt."""
-    ap = argparse.ArgumentParser(description="Run multi-corpus pilot curation audit on GPU")
+    """Run a pilot or production curation shard on GPU and emit Zstd Parquet + `.done.json`."""
+    ap = argparse.ArgumentParser(description="Run multi-corpus GPU curation")
     ap.add_argument("--config", default=None)
     ap.add_argument(
         "--corpus-type",
         default="avspeech_conformed",
-        choices=["avspeech_conformed", "directory_tree", "jsonl_manifest"],
+        choices=["avspeech_conformed", "directory_tree", "longform_dialog", "jsonl_manifest"],
     )
     ap.add_argument("--corpus-name", default="avspeech")
     ap.add_argument("--source-path", default=None)
     ap.add_argument("--volume-label", default=None, help="Specific conformed volume (auto-picks first if omitted)")
-    ap.add_argument("--max-clips", type=int, default=24)
+    ap.add_argument("--max-clips", type=int, default=None)
     ap.add_argument("--device-id", type=int, default=0)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--save-assets", action="store_true")
+    ap.add_argument("--resume", action="store_true", help="Skip shard if verified .done.json already exists")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
@@ -141,7 +146,8 @@ def main_pilot_audit() -> None:
         source_path=args.source_path,
         volume_label=vol or "pilot",
     )
-    shard_label = f"{args.corpus_name}_{vol or 'pilot'}_n{args.max_clips}"
+    suffix = f"_n{args.max_clips}" if args.max_clips else ""
+    shard_label = f"{args.corpus_name}_{vol or 'shard'}{suffix}"
     summary = run_adapter_curation(
         cfg,
         adapter,
@@ -150,6 +156,7 @@ def main_pilot_audit() -> None:
         out_dir=args.out_dir,
         device_id=args.device_id,
         save_curated_assets=args.save_assets,
+        skip_if_done=args.resume,
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
 
@@ -195,37 +202,43 @@ def main_verify_e2e() -> None:
     args = ap.parse_args()
 
     pool: list[CleanSpeechClipItem] = []
-    silent_pool: list[np.ndarray] = []
+    silent_by_spk: dict[str, list[np.ndarray]] = {}
 
     if args.assets_dir and Path(args.assets_dir).is_dir():
         import soundfile as sf
 
-        for npz_p in sorted(Path(args.assets_dir).rglob("*.npz"))[:12]:
+        for npz_p in sorted(Path(args.assets_dir).rglob("*.npz"))[:40]:
+            data = np.load(str(npz_p))
+            grp = str(data["group_id"]) if "group_id" in data else (
+                npz_p.stem.split("__")[1] if "__" in npz_p.stem else npz_p.stem
+            )
+            if "silent_face_rgb" in data and len(data["silent_face_rgb"]) >= 4:
+                silent_by_spk.setdefault(grp, []).append(data["silent_face_rgb"])
+
+            if npz_p.name.endswith(".neg.npz"):
+                continue
             wav_p = npz_p.with_name(npz_p.stem + ".target.wav")
             if not wav_p.is_file():
                 continue
-            data = np.load(str(npz_p))
             wav, _ = sf.read(str(wav_p), dtype="float32")
             face = data["face_rgb"]
-            states = data["frame_states"]
-            sil_frames = face[np.isin(states, [3, 4, 5])]
-            if len(sil_frames) >= 6:
-                silent_pool.append(sil_frames)
+            sil_f = data["silent_face_rgb"] if ("silent_face_rgb" in data and len(data["silent_face_rgb"]) >= 4) else None
             if len(face) >= 25 and len(wav) >= len(face) * 640:
                 pool.append(
                     CleanSpeechClipItem(
                         clip_id=npz_p.stem,
-                        speaker_group_id=npz_p.stem.split("__")[1] if "__" in npz_p.stem else npz_p.stem,
+                        speaker_group_id=grp,
                         face_rgb=face,
                         clean_audio_16k=wav[: len(face) * 640],
-                        silent_face_rgb=sil_frames if len(sil_frames) >= 4 else None,
+                        silent_face_rgb=sil_f,
                     )
                 )
 
-    if len(pool) < 2:
+    distinct_spks = {it.speaker_group_id for it in pool}
+    if len(distinct_spks) < 2:
         rng = np.random.default_rng(42)
         for spk_i in range(4):
-            T_c = 75  # 3.0s
+            T_c = 75
             t_ax = np.arange(T_c * 640, dtype=np.float32) / 16000.0
             f0 = 125.0 + 35.0 * spk_i
             clean_w = (0.18 * np.sin(2 * np.pi * f0 * t_ax) + 0.08 * np.sin(4 * np.pi * f0 * t_ax)).astype(
@@ -245,7 +258,7 @@ def main_verify_e2e() -> None:
 
     ds = LongFormAVTSEDataset(
         pool,
-        silent_face_pool=silent_pool,
+        silent_face_by_speaker=silent_by_spk,
         epoch_length=max(4, args.batch_size * 2),
         fixed_duration_s=args.episode_sec,
     )
@@ -274,13 +287,14 @@ def main_verify_e2e() -> None:
 
     gate = InferenceSilenceGateAndMemoryAnchor()
     clamped = gate.apply_hysteresis_clamp(est.detach(), torch.sigmoid(pvad_logits.detach()))
+    reg = batch["regime_25hz"][0].numpy()
     metrics = evaluate_longform_avtse_episode(
         clamped[0].cpu().numpy(),
         tar[0].cpu().numpy(),
         mix[0].cpu().numpy(),
         pvad[0].cpu().numpy(),
+        regime_25hz=reg,
     )
-    reg = batch["regime_25hz"][0].numpy()
     regime_dist = {
         "QQ": round(float(np.mean(reg == 0)), 3),
         "SQ": round(float(np.mean(reg == 1)), 3),
@@ -292,6 +306,7 @@ def main_verify_e2e() -> None:
         "pool_clips_used": len(pool),
         "batch_mixture_shape": list(mix.shape),
         "batch_video_shape": list(vid.shape),
+        "batch_lip88_shape": list(batch["target_lip_avhubert"].shape),
         "sample0_regime_distribution": regime_dist,
         "loss_total": round(float(losses["loss"].item()), 4),
         "loss_active_sdr": round(float(losses["loss_active_sdr"].item()), 4),

@@ -1,11 +1,12 @@
-"""Hierarchical YAML & environment-variable configuration loader for avtse_curator."""
+"""Hierarchical YAML & environment-variable configuration loader with invariant validation."""
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import copy
-import os
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import yaml
 
@@ -29,7 +30,7 @@ def _default_yaml_path() -> Path:
 
 @dataclass
 class CuratorConfig:
-    """Wrapper around the merged hierarchical config dictionary with helper accessors."""
+    """Wrapper around the merged hierarchical config dictionary with invariant validation."""
 
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -40,6 +41,15 @@ class CuratorConfig:
                 return default
             cur = cur[part]
         return cur
+
+    def set_dotted(self, dotted_key: str, value: Any) -> None:
+        parts = dotted_key.split(".")
+        cur = self.raw
+        for p in parts[:-1]:
+            if p not in cur or not isinstance(cur[p], dict):
+                cur[p] = {}
+            cur = cur[p]
+        cur[parts[-1]] = value
 
     def model_path(self, key: str, env_var: str | None = None) -> Path:
         if env_var and os.environ.get(env_var):
@@ -59,9 +69,46 @@ class CuratorConfig:
     def samples_per_frame(self) -> int:
         return int(self.get("pipeline.samples_per_video_frame", 640))
 
+    def validate(self) -> None:
+        """Verify physical A/V clock locking, normalization prohibition, and gate monotonicity."""
+        if self.fps <= 0 or self.sample_rate <= 0:
+            raise ValueError(f"Invalid fps={self.fps} or sample_rate={self.sample_rate}")
+        if self.sample_rate % self.fps != 0:
+            raise ValueError(
+                f"sample_rate ({self.sample_rate}) must be an integer multiple of video_fps ({self.fps})"
+            )
+        expected_spf = self.sample_rate // self.fps
+        if self.samples_per_frame != expected_spf:
+            raise ValueError(
+                f"samples_per_video_frame ({self.samples_per_frame}) != sample_rate // fps ({expected_spf})"
+            )
+        if bool(self.get("pipeline.normalize_audio", False)):
+            raise ValueError(
+                "pipeline.normalize_audio MUST remain False for silence-suppressing AV-TSE"
+            )
 
-def load_config(override_path: str | Path | None = None) -> CuratorConfig:
-    """Load `configs/default.yaml` and merge an optional override YAML + env overrides."""
+        gold_bak = float(self.get("quality_gates.tier_gold.min_dnsmos_bak", 4.10))
+        silv_bak = float(self.get("quality_gates.tier_silver.min_dnsmos_bak", 3.80))
+        if gold_bak < silv_bak:
+            raise ValueError(f"tier_gold.min_dnsmos_bak ({gold_bak}) < tier_silver ({silv_bak})")
+
+        r_sum = (
+            float(self.get("dynamic_mixing.target_ratio_ss", 0.42))
+            + float(self.get("dynamic_mixing.target_ratio_sq", 0.23))
+            + float(self.get("dynamic_mixing.target_ratio_qs", 0.23))
+            + float(self.get("dynamic_mixing.target_ratio_qq", 0.12))
+        )
+        if abs(r_sum - 1.0) > 1e-2:
+            raise ValueError(f"dynamic_mixing 4-state ratios must sum to 1.0, got {r_sum:.4f}")
+
+
+def load_config(
+    override_path: str | Path | None = None,
+    *,
+    overrides: Sequence[str] | None = None,
+    validate: bool = True,
+) -> CuratorConfig:
+    """Load `configs/default.yaml` and merge an optional override YAML + env/CLI overrides."""
     base_path = _default_yaml_path()
     with base_path.open("r", encoding="utf-8") as f:
         merged: dict[str, Any] = yaml.safe_load(f) or {}
@@ -84,4 +131,13 @@ def load_config(override_path: str | Path | None = None) -> CuratorConfig:
         if os.environ.get(env_k):
             merged.setdefault(sec, {})[subk] = os.environ[env_k]
 
-    return CuratorConfig(raw=merged)
+    cfg = CuratorConfig(raw=merged)
+    for item in overrides or ():
+        if "=" not in item:
+            raise ValueError(f"Expected override 'section.key=value', got {item!r}")
+        k, v_str = item.split("=", 1)
+        cfg.set_dotted(k.strip(), yaml.safe_load(v_str))
+
+    if validate:
+        cfg.validate()
+    return cfg

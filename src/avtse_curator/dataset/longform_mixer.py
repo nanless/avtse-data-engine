@@ -1,22 +1,21 @@
 """PyTorch Long-Form (`15s–60s`) 4-State (`SS / SQ / QS / QQ`) Dynamic On-the-Fly Mixing Dataset.
 
-Implements the complete Golden Recipe for silence-suppressing Long-Form AV-TSE:
-  - Model input `mixture_audio`  : Continuous `15s–60s` full-length mixed & noisy reverberant audio.
-  - Model input `target_video`   : Continuous `15s–60s` 25fps (`1 frame == 640 samples`) target face
-                                   RGB stream covering speaking intervals AND authentic silent/non-vocal
-                                   lip-motion negative intervals (`State B` palindrome or hard-negative).
-  - Supervision `target_audio`   : Strictly ZERO (`0.0`) on `QS` and `QQ` intervals; strictly target
-                                   speaker's **direct + 50ms early-reflection clean voice** on `SQ`/`SS`
-                                   intervals (100% free of noise, BGM, late reverb, and other voices!).
-  - Supervision `target_pvad`    : Exact 25Hz binary target speech activity label (`1.0` on active
-                                   target speech, `0.0` on `QS` & `QQ`) for the parallel `pVAD` head.
-  - Strictly enforces `normalize_audio = False` across windows so `-70 dB` silent floors are never
-    rescaled into full-scale noise blasts.
+Reviewed & hardened against three critical data-leakage and shortcut traps:
+  1. **Zero Same-Speaker Interferer Leakage**: Requires `>= 2` distinct `speaker_group_id`s so a
+     target speaker is NEVER mixed against their own voice as an interferer.
+  2. **Zero Cross-Speaker Face-Splice Shortcut**: Silent target turns (`QS`/`QQ`) NEVER splice a
+     different speaker's face from an untagged global `silent_face_pool` (which would create an
+     identity-change mute shortcut!); instead uses only same-speaker `State B` clips or lowest-mouth-
+     aperture micro-motion synthesis from the target speaker's own face.
+  3. **Smooth 10ms Early-Reflection Turn-Offset Taper**: Applies a raised-cosine release ramp at
+     active-to-silent boundaries so truncating `target_gt` introduces zero rectangular step clicks.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+import math
+from typing import Any
 
 import numpy as np
 import torch
@@ -47,7 +46,7 @@ class CleanSpeechClipItem:
     speaker_group_id: str          # `youtube_id` or `corpus:speaker_id` for same-speaker stitching
     face_rgb: np.ndarray           # uint8 (T, H, W, 3) @ 25fps
     clean_audio_16k: np.ndarray    # float32 (T * 640,) @ 16kHz
-    silent_face_rgb: np.ndarray | None = None  # Optional authentic State-B frames of the same speaker
+    silent_face_rgb: np.ndarray | None = None  # Optional authentic State-B frames of the SAME speaker
 
 
 def _rms(x: np.ndarray) -> float:
@@ -75,7 +74,6 @@ def _sample_pink_or_babble_noise(rng: np.random.Generator, n_samples: int, noise
         reps = (n_samples + len(base) - 1) // max(1, len(base))
         return np.tile(base, reps)[:n_samples].astype(np.float32)
 
-    # Realistic non-stationary shaped ambient noise fallback (`1/f` pink + amplitude modulation)
     white = rng.standard_normal(n_samples).astype(np.float32)
     freqs = np.fft.rfftfreq(n_samples, d=1.0 / 16000.0)
     shaping = 1.0 / np.sqrt(np.maximum(freqs, 20.0))
@@ -87,6 +85,45 @@ def _sample_pink_or_babble_noise(rng: np.random.Generator, n_samples: int, noise
     return shaped * 0.02
 
 
+def _pick_most_closed_mouth_frame(face_rgb: np.ndarray) -> np.ndarray:
+    """Pick the frame with lowest inner-mouth contrast (most closed mouth) from a speaker's clip."""
+    T, H, W = face_rgb.shape[:3]
+    if T <= 1:
+        return face_rgb[0]
+    y0, y1 = int(0.66 * H), int(0.86 * H)
+    x0, x1 = int(0.36 * W), int(0.64 * W)
+    mouth_box = face_rgb[:, y0:y1, x0:x1].astype(np.float32).mean(axis=-1)
+    # Open oral cavity creates a dark shadow region -> high (p85 - p15) contrast; closed lips minimize it
+    contrast = np.percentile(mouth_box, 85, axis=(1, 2)) - np.percentile(mouth_box, 15, axis=(1, 2))
+    best_idx = int(np.argmin(contrast))
+    return face_rgb[best_idx]
+
+
+def _smooth_active_envelope(target_pvad_25hz: np.ndarray, spf: int = 640, taper_samples: int = 160) -> np.ndarray:
+    """Build sample-rate active target envelope with 10ms raised-cosine edge tapers (zero chop clicks)."""
+    env = np.repeat((target_pvad_25hz > 0.5).astype(np.float32), spf)
+    n = len(env)
+    if taper_samples <= 1 or n < taper_samples * 2:
+        return env
+    t = np.linspace(0.0, math.pi / 2.0, taper_samples, dtype=np.float32)
+    fade_in = np.sin(t) ** 2
+    fade_out = fade_in[::-1]
+
+    # Detect binary transitions
+    active_f = target_pvad_25hz > 0.5
+    T_f = len(active_f)
+    for f in range(T_f):
+        if active_f[f]:
+            if f == 0 or not active_f[f - 1]:
+                s0 = f * spf
+                env[s0 : min(n, s0 + taper_samples)] *= fade_in[: min(taper_samples, n - s0)]
+            if f == T_f - 1 or not active_f[f + 1]:
+                s1 = (f + 1) * spf
+                st = max(0, s1 - taper_samples)
+                env[st:s1] *= fade_out[taper_samples - (s1 - st) :]
+    return env
+
+
 class LongFormAVTSEDataset(Dataset):
     """Dynamic On-the-Fly `15s–60s` 4-State (`SS/SQ/QS/QQ`) Audio-Visual Mixing Dataset."""
 
@@ -95,6 +132,7 @@ class LongFormAVTSEDataset(Dataset):
         clean_pool: Sequence[CleanSpeechClipItem],
         *,
         silent_face_pool: Sequence[np.ndarray] = (),
+        silent_face_by_speaker: Mapping[str, Sequence[np.ndarray]] | None = None,
         noise_pool: Sequence[np.ndarray] = (),
         mix_cfg: Mapping[str, Any] | None = None,
         epoch_length: int = 2000,
@@ -112,40 +150,52 @@ class LongFormAVTSEDataset(Dataset):
         self.base_seed = int(seed)
 
         self.by_speaker: dict[str, list[int]] = {}
+        self.silent_by_speaker: dict[str, list[np.ndarray]] = {}
         for idx, item in enumerate(self.clean_pool):
             self.by_speaker.setdefault(item.speaker_group_id, []).append(idx)
+            if item.silent_face_rgb is not None and item.silent_face_rgb.shape[0] >= 4:
+                self.silent_by_speaker.setdefault(item.speaker_group_id, []).append(item.silent_face_rgb)
+
+        if silent_face_by_speaker is not None:
+            for spk, clips in silent_face_by_speaker.items():
+                for c in clips:
+                    if c.shape[0] >= 4:
+                        self.silent_by_speaker.setdefault(spk, []).append(c)
+
         self.speaker_groups = sorted(self.by_speaker.keys())
+        if len(self.speaker_groups) < 2:
+            raise ValueError(
+                f"LongFormAVTSEDataset requires >= 2 distinct speaker_group_ids to prevent "
+                f"same-speaker interferer leakage; got {self.speaker_groups}"
+            )
 
     def __len__(self) -> int:
         return self.epoch_length
 
     def _build_silent_visual_span(
         self,
+        tar_grp: str,
         anchor_item: CleanSpeechClipItem,
         n_frames: int,
         rng: np.random.Generator,
         *,
         inject_hard_lip_motion: bool,
     ) -> np.ndarray:
-        """Construct `n_frames` of target-silent visual frames WITHOUT static single-frame freezing."""
+        """Construct `n_frames` of target-silent visual frames strictly preserving target face identity."""
         if inject_hard_lip_motion and anchor_item.face_rgb.shape[0] >= 8:
-            # Desynchronized silent lip-motion hard negative from a DIFFERENT utterance slice of target
-            # (with its original audio completely discarded and GT strictly 0!)
-            reversed_or_shifted = anchor_item.face_rgb[::-1]
-            return palindrome_loop_frames(reversed_or_shifted, n_frames)
+            # Desynchronized silent lip-motion hard negative of the SAME target speaker (audio discarded, GT=0)
+            reversed_clip = anchor_item.face_rgb[::-1]
+            return palindrome_loop_frames(reversed_clip, n_frames)
 
-        if anchor_item.silent_face_rgb is not None and anchor_item.silent_face_rgb.shape[0] >= 4:
-            return palindrome_loop_frames(anchor_item.silent_face_rgb, n_frames)
-
-        if self.silent_face_pool:
-            cand = self.silent_face_pool[int(rng.integers(0, len(self.silent_face_pool)))]
+        same_spk_sil = self.silent_by_speaker.get(tar_grp, ())
+        if same_spk_sil:
+            cand = same_spk_sil[int(rng.integers(0, len(same_spk_sil)))]
             if cand.shape[1:3] == anchor_item.face_rgb.shape[1:3]:
                 return palindrome_loop_frames(cand, n_frames)
 
-        # Fallback: take lowest-motion boundary frame & inject natural head micro-sway + sensor noise
-        return synthesize_natural_micro_motion_from_closed_frame(
-            anchor_item.face_rgb[0], n_frames, rng=rng
-        )
+        # Identity-preserving fallback: pick target speaker's own most-closed-mouth frame + natural micro-sway
+        closed_frame = _pick_most_closed_mouth_frame(anchor_item.face_rgb)
+        return synthesize_natural_micro_motion_from_closed_frame(closed_frame, n_frames, rng=rng)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
         rng = np.random.default_rng(self.base_seed + index * 104729)
@@ -161,11 +211,9 @@ class LongFormAVTSEDataset(Dataset):
                     float(self.cfg.get("episode_max_s", 30.0)),
                 )
             )
-        total_frames = max(75, int(round(ep_dur_s * fps)))
+        total_frames = max(75, round(ep_dur_s * fps))
         total_samples = total_frames * spf
 
-        # 1. Pick target speaker group & stitch multi-turn timeline:
-        #    Target active ratio ~ (SS 42% + SQ 23% = 65%), Target silent ratio ~ (QS 23% + QQ 12% = 35%)
         tar_grp = self.speaker_groups[int(rng.integers(0, len(self.speaker_groups)))]
         tar_indices = self.by_speaker[tar_grp]
         anchor_item = self.clean_pool[tar_indices[0]]
@@ -177,10 +225,8 @@ class LongFormAVTSEDataset(Dataset):
         hard_neg_prob = float(self.cfg.get("qs_hard_lip_motion_prob", 0.30))
         fade_ms = float(self.cfg.get("crossfade_ms", 20.0))
 
-        # Alternate natural speaking turns and silent listening/pause turns across the 15-60s episode
         cursor_f = 0
-        start_with_silence = bool(rng.random() < 0.35)
-        is_speaking_turn = not start_with_silence
+        is_speaking_turn = not bool(rng.random() < 0.35)
 
         while cursor_f < total_frames:
             rem_f = total_frames - cursor_f
@@ -199,23 +245,20 @@ class LongFormAVTSEDataset(Dataset):
                 cursor_f += seg_f
                 is_speaking_turn = False
             else:
-                # Insert 1.0s – 4.5s silent/listening turn (guarantees ~30-38% QS + QQ negative frames!)
                 sil_f = min(rem_f, int(rng.integers(25, 112)))
                 if sil_f <= 0:
                     break
                 use_hard_lip = bool(rng.random() < hard_neg_prob)
                 target_video[cursor_f : cursor_f + sil_f] = self._build_silent_visual_span(
-                    anchor_item, sil_f, rng, inject_hard_lip_motion=use_hard_lip
+                    tar_grp, anchor_item, sil_f, rng, inject_hard_lip_motion=use_hard_lip
                 )
-                # target_dry & target_pvad remain strictly 0.0!
                 cursor_f += sil_f
                 is_speaking_turn = True
 
-        # 2. Sample 1–3 distinct interfering speakers & place them onto `SS` (~2/3 of active) and `QS` (~2/3 of silent)
-        other_groups = [g for g in self.speaker_groups if g != tar_grp] or self.speaker_groups
+        other_groups = [g for g in self.speaker_groups if g != tar_grp]
         probs_k = self.cfg.get("interferer_count_probs", [0.75, 0.20, 0.05])
         n_interf = int(rng.choice([1, 2, 3], p=np.asarray(probs_k, dtype=np.float64) / np.sum(probs_k)))
-        n_interf = min(n_interf, max(1, len(other_groups)))
+        n_interf = min(n_interf, len(other_groups))
 
         rir_cfg = self.cfg.get("rir", {})
         use_rir = bool(rir_cfg.get("enabled", True))
@@ -236,19 +279,19 @@ class LongFormAVTSEDataset(Dataset):
             target_mix_comp = target_dry.copy()
             target_gt = target_dry.copy()
 
-        # Re-zero inactive intervals identically on `target_gt` so RIR early-tail never pollutes `QS`/`QQ`
+        # Apply smooth 10ms release envelope so QS/QQ intervals are strictly 0.0 with zero chop clicks!
+        smooth_act_env = _smooth_active_envelope(target_pvad, spf=spf, taper_samples=160)
+        target_gt = (target_gt * smooth_act_env).astype(np.float32)
         active_sample_mask = np.repeat(target_pvad > 0.5, spf)
-        target_gt = np.where(active_sample_mask, target_gt, 0.0).astype(np.float32)
 
-        # Build interfering talker tracks covering ~65% of speaking frames (`SS`) and ~65% of silent frames (`QS`)
         interf_sum = np.zeros(total_samples, dtype=np.float32)
         interf_active_25hz = np.zeros(total_frames, dtype=bool)
         sir_lo, sir_hi = [float(x) for x in self.cfg.get("sir_db_range", [-10.0, 15.0])]
         ref_active_wav = target_mix_comp[active_sample_mask]
-        if ref_active_wav.size < 640:
+        if ref_active_wav.size < 640 or _rms(ref_active_wav) < 1e-6:
             ref_active_wav = np.full(6400, 0.05, dtype=np.float32)
 
-        chosen_igroups = list(rng.choice(other_groups, size=n_interf, replace=len(other_groups) < n_interf))
+        chosen_igroups = list(rng.choice(other_groups, size=n_interf, replace=False))
         for k_i, igrp in enumerate(chosen_igroups):
             i_track = np.zeros(total_samples, dtype=np.float32)
             icursor = int(rng.integers(0, 15))
@@ -271,21 +314,18 @@ class LongFormAVTSEDataset(Dataset):
                 gain = (_rms(ref_active_wav) / (10.0 ** (sir_db / 20.0))) / max(_rms(active_i), 1e-6)
                 interf_sum += (i_track * gain).astype(np.float32)
 
-        # 3. Add continuous ambient / non-stationary background noise across ALL 4 states (`SS/SQ/QS/QQ`)
         snr_lo, snr_hi = [float(x) for x in self.cfg.get("snr_db_range", [-5.0, 20.0])]
         snr_db = float(rng.uniform(snr_lo, snr_hi))
         raw_noise = _sample_pink_or_babble_noise(rng, total_samples, self.noise_pool)
         scaled_noise = _scale_to_target_snr_db(ref_active_wav, raw_noise, snr_db)
 
         mixture_audio = target_mix_comp + interf_sum + scaled_noise
-        # Anti-clipping safety headroom ONLY when peak > 0.98 (scales mixture & GT by identical scalar!)
         peak = float(np.max(np.abs(mixture_audio))) if mixture_audio.size > 0 else 0.0
         if peak > 0.98:
             headroom = 0.95 / peak
             mixture_audio *= headroom
             target_gt *= headroom
 
-        # 4. Classify exact 25Hz 4-quadrant regime tags (`QQ=0, SQ=1, SS=2, QS=3`)
         tar_act = target_pvad > 0.5
         regime_25hz = np.zeros(total_frames, dtype=np.int64)
         regime_25hz[tar_act & (~interf_active_25hz)] = REGIME_SQ
@@ -293,7 +333,6 @@ class LongFormAVTSEDataset(Dataset):
         regime_25hz[(~tar_act) & interf_active_25hz] = REGIME_QS
         regime_25hz[(~tar_act) & (~interf_active_25hz)] = REGIME_QQ
 
-        # 5. Visual robustness perturbations (+-1..3f A/V micro-jitter, freeze-catchup, orthogonal occlusion)
         vid_aug = target_video
         if rng.random() < float(self.cfg.get("av_jitter_prob", 0.50)):
             max_jf = int(self.cfg.get("av_jitter_max_frames", 3))
@@ -311,7 +350,6 @@ class LongFormAVTSEDataset(Dataset):
         else:
             occ_mask = np.zeros(total_frames, dtype=bool)
 
-        # Format visual tensor as float32 `(T, 3, H, W)` in `[0, 1]`
         video_tensor = torch.from_numpy(np.ascontiguousarray(vid_aug)).permute(0, 3, 1, 2).float() / 255.0
 
         return {

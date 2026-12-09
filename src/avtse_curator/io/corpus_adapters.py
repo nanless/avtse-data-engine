@@ -6,23 +6,23 @@ samples`) streaming contract while keeping all raw datasets 100% read-only:
   1. `avspeech_conformed` : Byte-offset `os.pread` streaming from uncompressed cold-storage `.tar`
                             volumes into `/dev/shm` + `(face_x, face_y)` CSV anchor binding.
   2. `directory_tree`     : General adapter for **VoxCeleb2 / VoxBlink2 / LRS2 / LRS3 / MuAViC /
-                            Mandarin-AVSR / Chinese-Lips / WildVSR** directory hierarchies
-                            (`speaker_id/video_id/clip.mp4` or paired `.mp4 + .wav`).
+                            Mandarin-AVSR / Chinese-Lips / WildVSR** directory hierarchies.
   3. `longform_dialog`    : Continuous long-form (`30s–60min+`) multi-party video adapter for
-                            **CANDOR / RoomReader / MISP / UniTalk-ASD / Real-World-AVSE** using
-                            PySceneDetect-style shot-cut segmentation & sliding `15s–60s` turn-taking
-                            window extraction.
-  4. `jsonl_manifest`     : Universal custom JSONL/CSV manifest adapter (`video_path`, optional
-                            `audio_path`, optional `speaker_id`, optional `face_x, face_y`).
+                            **CANDOR / RoomReader / MISP / UniTalk-ASD / Real-World-AVSE** slicing
+                            long recordings into manageable single-session windows.
+  4. `jsonl_manifest`     : Universal custom JSONL manifest adapter supporting sub-window slicing
+                            `[start_sec, end_sec]` and optional `(face_x, face_y)` coordinates.
 """
 from __future__ import annotations
 
-import json
-import tempfile
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+import json
+import math
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+import tempfile
+from typing import Any
 
 import av
 import numpy as np
@@ -51,26 +51,99 @@ class CorpusItemSpec:
 
 
 def extract_embedded_audio_to_wav(mp4_path: str | Path, dst_wav: str | Path, target_sr: int = 16000) -> Path:
-    """Decode embedded audio track from a single-container `.mp4`/`.mkv`/`.webm` via PyAV into WAV."""
+    """Decode embedded audio from `.mp4`/`.mkv`/`.webm` with sub-ms A/V start-PTS synchronization.
+
+    Compares first audio frame PTS `a_t0` against first video frame PTS `v_t0`:
+      - If audio starts earlier than video (`a_t0 < v_t0`, e.g., AAC priming or B-frame CTS offset),
+        trims leading `round((v_t0 - a_t0) * target_sr)` audio samples.
+      - If audio starts later than video (`a_t0 > v_t0`), pads leading zeros so sample `0` aligns
+        strictly to video frame `0`.
+    """
     out_p = Path(dst_wav)
     chunks: list[np.ndarray] = []
-    in_sr = target_sr
+    v_t0: float | None = None
+    a_t0: float | None = None
+
     with av.open(str(mp4_path)) as container:
         if not container.streams.audio:
             raise ValueError(f"No embedded audio stream in {mp4_path}")
+        if container.streams.video:
+            vstream = container.streams.video[0]
+            if vstream.start_time is not None and vstream.time_base is not None:
+                v_t0 = float(vstream.start_time * vstream.time_base)
         astream = container.streams.audio[0]
+        if astream.start_time is not None and astream.time_base is not None:
+            a_t0 = float(astream.start_time * astream.time_base)
+
         resampler = av.AudioResampler(format="fltp", layout="mono", rate=int(target_sr))
         for frame in container.decode(astream):
+            if a_t0 is None and frame.time is not None:
+                a_t0 = float(frame.time)
             for rframe in resampler.resample(frame):
-                arr = rframe.to_ndarray()
-                chunks.append(arr.reshape(-1).astype(np.float32))
+                chunks.append(rframe.to_ndarray().reshape(-1).astype(np.float32))
         for rframe in resampler.resample(None):
             chunks.append(rframe.to_ndarray().reshape(-1).astype(np.float32))
+
     if not chunks:
         raise ValueError(f"Empty audio decoded from {mp4_path}")
     mono = np.concatenate(chunks, axis=0)
-    sf.write(str(out_p), mono, int(in_sr), subtype="FLOAT")
+
+    if v_t0 is not None and a_t0 is not None and abs(v_t0 - a_t0) <= 0.50:
+        delta_samples = round((v_t0 - a_t0) * float(target_sr))
+        if delta_samples > 0 and delta_samples < len(mono):
+            mono = mono[delta_samples:]
+        elif delta_samples < 0:
+            mono = np.pad(mono, (-delta_samples, 0), mode="constant")
+
+    sf.write(str(out_p), mono, int(target_sr), subtype="FLOAT")
     return out_p
+
+
+def decode_local_video_25fps_16k(
+    video_path: str | Path,
+    audio_path: str | Path | None = None,
+    *,
+    item_key: str | None = None,
+    group_id: str | None = None,
+    window_start_sec: float = 0.0,
+    window_end_sec: float | None = None,
+    shm_dir: str | Path = "/dev/shm/avtse_engine_work",
+) -> DecodedAVClip:
+    """Universal zero-drift 25fps/16kHz decoder for any local video (+ optional separate audio) file."""
+    vp = Path(video_path)
+    if not vp.is_file():
+        raise FileNotFoundError(f"Video file not found: {vp}")
+    key = item_key or vp.stem
+    gid = group_id or key
+
+    if audio_path is not None and Path(audio_path).is_file():
+        return decode_local_pair_25fps_16k(
+            vp,
+            Path(audio_path),
+            clip_key=key,
+            window_start_sec=window_start_sec,
+            window_end_sec=window_end_sec,
+            allow_generic_stem=True,
+            group_id_override=gid,
+        )
+
+    tmp_root = Path(shm_dir) if Path(shm_dir).exists() else Path(tempfile.gettempdir())
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=tmp_root, prefix="avtse_emb_", suffix=".wav") as tmp_w:
+        extract_embedded_audio_to_wav(vp, tmp_w.name, target_sr=16000)
+        return decode_local_pair_25fps_16k(
+            vp,
+            Path(tmp_w.name),
+            clip_key=key,
+            window_start_sec=window_start_sec,
+            window_end_sec=window_end_sec,
+            allow_generic_stem=True,
+            group_id_override=gid,
+        )
+
+
+# Backward-compatible private alias imported by external inference pipelines
+_decode_local_video_25fps_16k = decode_local_video_25fps_16k
 
 
 def detect_hard_shot_cuts(frames_rgb: np.ndarray, hist_diff_thresh: float = 0.52) -> list[tuple[int, int]]:
@@ -78,8 +151,10 @@ def detect_hard_shot_cuts(frames_rgb: np.ndarray, hist_diff_thresh: float = 0.52
     import cv2
 
     T = int(frames_rgb.shape[0])
-    if T <= 1:
-        return [(0, T)]
+    if T <= 0:
+        return []
+    if T == 1:
+        return [(0, 1)]
     hists: list[np.ndarray] = []
     for t in range(T):
         small = cv2.resize(frames_rgb[t], (64, 64), interpolation=cv2.INTER_AREA)
@@ -90,7 +165,6 @@ def detect_hard_shot_cuts(frames_rgb: np.ndarray, hist_diff_thresh: float = 0.52
 
     cuts = [0]
     for t in range(1, T):
-        # Bhattacharyya distance in [0, 1]
         bc = float(np.sum(np.sqrt(np.maximum(hists[t - 1] * hists[t], 0.0))))
         bhatt = float(np.sqrt(max(0.0, 1.0 - min(1.0, bc))))
         if bhatt >= float(hist_diff_thresh):
@@ -108,7 +182,7 @@ class BaseCorpusAdapter:
         raise NotImplementedError
 
     @contextmanager
-    def open_session(self) -> Iterator["BaseCorpusAdapter"]:
+    def open_session(self) -> Iterator[BaseCorpusAdapter]:
         yield self
 
     def decode_item(self, spec: CorpusItemSpec) -> DecodedAVClip:
@@ -135,7 +209,6 @@ class AVSpeechConformedAdapter(BaseCorpusAdapter):
         self.shm_dir = Path(shm_dir)
         self.min_shm_free_mb = int(min_shm_free_mb)
         self._reader: Any = None
-        self._cm: Any = None
 
     def list_items(self, max_items: int | None = None) -> list[CorpusItemSpec]:
         keys = self.snapshot.list_paired_clips(self.volume_label)
@@ -168,7 +241,7 @@ class AVSpeechConformedAdapter(BaseCorpusAdapter):
         return specs
 
     @contextmanager
-    def open_session(self) -> Iterator["AVSpeechConformedAdapter"]:
+    def open_session(self) -> Iterator[AVSpeechConformedAdapter]:
         with self.snapshot.open_volume(
             self.volume_label, shm_dir=self.shm_dir, min_shm_free_mb=self.min_shm_free_mb
         ) as reader:
@@ -185,7 +258,7 @@ class AVSpeechConformedAdapter(BaseCorpusAdapter):
 
 
 class DirectoryVideoCorpusAdapter(BaseCorpusAdapter):
-    """Adapter for VoxCeleb2, VoxBlink2, LRS2, LRS3, MuAViC, Mandarin-AVSR, or any MP4 directory tree."""
+    """Adapter for VoxCeleb2, VoxBlink2, LRS2, LRS3, MuAViC, Mandarin-AVSR, or any MP4/MKV directory tree."""
 
     def __init__(
         self,
@@ -196,29 +269,35 @@ class DirectoryVideoCorpusAdapter(BaseCorpusAdapter):
         speaker_depth: int = 1,
     ) -> None:
         self.root_dir = Path(root_dir)
+        if not self.root_dir.is_dir():
+            raise FileNotFoundError(f"Corpus root directory not found: {self.root_dir}")
         self.corpus_name = str(corpus_name)
-        self.shm_dir = check_shm_free_space(shm_dir, min_free_mb=512)
+        self.shm_dir = check_shm_free_space(shm_dir, min_free_mb=256)
         self.speaker_depth = int(speaker_depth)
 
     def list_items(self, max_items: int | None = None) -> list[CorpusItemSpec]:
-        mp4_files = sorted(self.root_dir.rglob("*.mp4"))
+        video_files = sorted(
+            p for p in self.root_dir.rglob("*") if p.is_file() and p.suffix.lower() in (".mp4", ".mkv", ".webm")
+        )
         if max_items is not None and max_items > 0:
-            mp4_files = mp4_files[:max_items]
+            video_files = video_files[:max_items]
         specs: list[CorpusItemSpec] = []
-        for mp4 in mp4_files:
-            rel = mp4.relative_to(self.root_dir)
+        for vp in video_files:
+            rel = vp.relative_to(self.root_dir)
             parts = rel.parts
             spk = parts[0] if len(parts) > self.speaker_depth else None
-            grp = "/".join(parts[:-1]) if len(parts) > 1 else mp4.stem
-            sib_wav = mp4.with_suffix(".wav")
+            grp = "/".join(parts[:-1]) if len(parts) > 1 else vp.stem
+            sib_wav = vp.with_suffix(".wav")
+            sib_flac = vp.with_suffix(".flac")
+            aud_p = str(sib_wav) if sib_wav.is_file() else (str(sib_flac) if sib_flac.is_file() else None)
             specs.append(
                 CorpusItemSpec(
                     corpus_name=self.corpus_name,
                     item_key=str(rel.with_suffix("")),
                     group_id=f"{self.corpus_name}:{grp}",
                     speaker_id=spk,
-                    video_path=str(mp4),
-                    audio_path=str(sib_wav) if sib_wav.is_file() else None,
+                    video_path=str(vp),
+                    audio_path=aud_p,
                 )
             )
         return specs
@@ -226,21 +305,108 @@ class DirectoryVideoCorpusAdapter(BaseCorpusAdapter):
     def decode_item(self, spec: CorpusItemSpec) -> DecodedAVClip:
         if not spec.video_path:
             raise ValueError(f"Missing video_path in {spec}")
-        vp = Path(spec.video_path)
-        if spec.audio_path and Path(spec.audio_path).is_file():
-            return decode_synthetic_key_pair(vp, Path(spec.audio_path), item_key=spec.item_key, group_id=spec.group_id)
-        with tempfile.NamedTemporaryFile(dir=self.shm_dir, prefix="avtse_ext_", suffix=".wav") as tmp_w:
-            extract_embedded_audio_to_wav(vp, tmp_w.name, target_sr=16000)
-            return decode_synthetic_key_pair(vp, Path(tmp_w.name), item_key=spec.item_key, group_id=spec.group_id)
+        return decode_local_video_25fps_16k(
+            spec.video_path,
+            spec.audio_path,
+            item_key=spec.item_key,
+            group_id=spec.group_id,
+            window_start_sec=spec.window_start_sec,
+            window_end_sec=spec.window_end_sec,
+            shm_dir=self.shm_dir,
+        )
+
+
+class LongFormDialogCorpusAdapter(BaseCorpusAdapter):
+    """Adapter slicing long multi-party videos (`CANDOR`, `RoomReader`, `MISP`, 30s–60min+) into windows."""
+
+    def __init__(
+        self,
+        root_dir: str | Path,
+        *,
+        corpus_name: str = "candor",
+        window_sec: float = 15.0,
+        hop_sec: float = 15.0,
+        shm_dir: str | Path = "/dev/shm/avtse_engine_work",
+    ) -> None:
+        self.root_dir = Path(root_dir)
+        if not self.root_dir.is_dir():
+            raise FileNotFoundError(f"Long-form dialog directory not found: {self.root_dir}")
+        self.corpus_name = str(corpus_name)
+        self.window_sec = max(3.0, float(window_sec))
+        self.hop_sec = max(1.5, float(hop_sec))
+        self.shm_dir = check_shm_free_space(shm_dir, min_free_mb=256)
+
+    @staticmethod
+    def _probe_duration_sec(video_path: Path) -> float:
+        with av.open(str(video_path)) as container:
+            if container.duration is not None and container.duration > 0:
+                return float(container.duration) / 1_000_000.0
+            if container.streams.video:
+                vs = container.streams.video[0]
+                if vs.duration is not None and vs.time_base is not None:
+                    return float(vs.duration * vs.time_base)
+        return 0.0
+
+    def list_items(self, max_items: int | None = None) -> list[CorpusItemSpec]:
+        videos = sorted(
+            p for p in self.root_dir.rglob("*") if p.is_file() and p.suffix.lower() in (".mp4", ".mkv", ".webm")
+        )
+        specs: list[CorpusItemSpec] = []
+        for vp in videos:
+            dur = self._probe_duration_sec(vp)
+            rel = str(vp.relative_to(self.root_dir).with_suffix(""))
+            sib_wav = vp.with_suffix(".wav")
+            aud_p = str(sib_wav) if sib_wav.is_file() else None
+            if dur <= self.window_sec * 1.25:
+                specs.append(
+                    CorpusItemSpec(
+                        corpus_name=self.corpus_name,
+                        item_key=rel,
+                        group_id=f"{self.corpus_name}:{rel}",
+                        video_path=str(vp),
+                        audio_path=aud_p,
+                    )
+                )
+            else:
+                n_w = max(1, int(math.floor((dur - self.window_sec) / self.hop_sec)) + 1)
+                for w_i in range(n_w):
+                    s0 = round(w_i * self.hop_sec, 3)
+                    s1 = round(min(dur, s0 + self.window_sec), 3)
+                    if s1 - s0 < 2.0:
+                        continue
+                    specs.append(
+                        CorpusItemSpec(
+                            corpus_name=self.corpus_name,
+                            item_key=f"{rel}__w{w_i:04d}_{s0:.1f}-{s1:.1f}",
+                            group_id=f"{self.corpus_name}:{rel}",
+                            video_path=str(vp),
+                            audio_path=aud_p,
+                            window_start_sec=s0,
+                            window_end_sec=s1,
+                        )
+                    )
+                    if max_items is not None and len(specs) >= max_items:
+                        return specs
+            if max_items is not None and len(specs) >= max_items:
+                return specs
+        return specs
+
+    def decode_item(self, spec: CorpusItemSpec) -> DecodedAVClip:
+        if not spec.video_path:
+            raise ValueError(f"Missing video_path in {spec}")
+        return decode_local_video_25fps_16k(
+            spec.video_path,
+            spec.audio_path,
+            item_key=spec.item_key,
+            group_id=spec.group_id,
+            window_start_sec=spec.window_start_sec,
+            window_end_sec=spec.window_end_sec,
+            shm_dir=self.shm_dir,
+        )
 
 
 class JSONLManifestCorpusAdapter(BaseCorpusAdapter):
-    """Universal JSONL manifest adapter for custom datasets (`CANDOR`, `RoomReader`, `Real-World-AVSE`, etc.).
-
-    Each JSONL row supports:
-      `{"item_key": "...", "video_path": "...", "audio_path": optional, "group_id": optional,
-        "speaker_id": optional, "face_x": optional, "face_y": optional}`
-    """
+    """Universal JSONL manifest adapter (`CANDOR`, `RoomReader`, `Real-World-AVSE`, custom manifests)."""
 
     def __init__(
         self,
@@ -250,8 +416,10 @@ class JSONLManifestCorpusAdapter(BaseCorpusAdapter):
         shm_dir: str | Path = "/dev/shm/avtse_engine_work",
     ) -> None:
         self.manifest_path = Path(manifest_jsonl)
+        if not self.manifest_path.is_file():
+            raise FileNotFoundError(f"JSONL manifest not found: {self.manifest_path}")
         self.corpus_name = str(corpus_name)
-        self.shm_dir = check_shm_free_space(shm_dir, min_free_mb=512)
+        self.shm_dir = check_shm_free_space(shm_dir, min_free_mb=256)
 
     def list_items(self, max_items: int | None = None) -> list[CorpusItemSpec]:
         specs: list[CorpusItemSpec] = []
@@ -261,11 +429,13 @@ class JSONLManifestCorpusAdapter(BaseCorpusAdapter):
                 if not line:
                     continue
                 row = json.loads(line)
+                if "video_path" not in row or not row["video_path"]:
+                    raise ValueError(f"Missing 'video_path' on line {idx + 1} of {self.manifest_path}")
                 vp = str(row["video_path"])
                 key = str(row.get("item_key") or Path(vp).stem or f"item_{idx:06d}")
                 anchor = (
                     (float(row["face_x"]), float(row["face_y"]))
-                    if ("face_x" in row and "face_y" in row and row["face_x"] is not None)
+                    if ("face_x" in row and "face_y" in row and row["face_x"] is not None and row["face_y"] is not None)
                     else None
                 )
                 specs.append(
@@ -288,12 +458,15 @@ class JSONLManifestCorpusAdapter(BaseCorpusAdapter):
     def decode_item(self, spec: CorpusItemSpec) -> DecodedAVClip:
         if not spec.video_path:
             raise ValueError(f"Missing video_path in {spec}")
-        vp = Path(spec.video_path)
-        if spec.audio_path and Path(spec.audio_path).is_file():
-            return decode_synthetic_key_pair(vp, Path(spec.audio_path), item_key=spec.item_key, group_id=spec.group_id)
-        with tempfile.NamedTemporaryFile(dir=self.shm_dir, prefix="avtse_man_", suffix=".wav") as tmp_w:
-            extract_embedded_audio_to_wav(vp, tmp_w.name, target_sr=16000)
-            return decode_synthetic_key_pair(vp, Path(tmp_w.name), item_key=spec.item_key, group_id=spec.group_id)
+        return decode_local_video_25fps_16k(
+            spec.video_path,
+            spec.audio_path,
+            item_key=spec.item_key,
+            group_id=spec.group_id,
+            window_start_sec=spec.window_start_sec,
+            window_end_sec=spec.window_end_sec,
+            shm_dir=self.shm_dir,
+        )
 
 
 def decode_synthetic_key_pair(
@@ -302,20 +475,24 @@ def decode_synthetic_key_pair(
     *,
     item_key: str,
     group_id: str,
+    window_start_sec: float = 0.0,
+    window_end_sec: float | None = None,
 ) -> DecodedAVClip:
     """Decode non-AVSpeech filenames cleanly onto the exact 25fps/16kHz (640 samples/frame) contract."""
-    # Reuse decode_local_pair_25fps_16k with a normalized synthetic stem if filename is not `{11char}_{start}-{end}`
-    safe_gid = (group_id.replace("/", "_") + "___________")[:11]
-    synth_key = f"custom/shard_00/{safe_gid}_0.000000-10.000000"
-    clip = decode_local_pair_25fps_16k(mp4_path, wav_path, clip_key=synth_key)
-    clip.clip_key = item_key
-    clip.youtube_id = group_id
-    clip.end_sec = round(clip.duration_s, 6)
-    return clip
+    return decode_local_pair_25fps_16k(
+        mp4_path,
+        wav_path,
+        clip_key=item_key,
+        window_start_sec=window_start_sec,
+        window_end_sec=window_end_sec,
+        allow_generic_stem=True,
+        group_id_override=group_id,
+    )
 
 
 SUPPORTED_ADAPTER_TYPES: Sequence[str] = (
     "avspeech_conformed",
     "directory_tree",
+    "longform_dialog",
     "jsonl_manifest",
 )

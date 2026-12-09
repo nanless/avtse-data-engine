@@ -1,14 +1,6 @@
 """Multi-Context Active Speaker Detection (ASD) & Sparse-Cue Audio-Visual Synchrony Scorer.
 
-Combines three anti-false-positive mechanisms inspired by GateFusion (WACV 2026), LASER (WACV 2026),
-CAST-ASD (2026), and Synchformer (ICASSP 2024):
-  1. Optional pretrained TalkNet-ASD neural scorer when `talknet_asd_ckpt` is installed, seamlessly
-     fused with fine-grained phoneme-viseme temporal envelope correlation.
-  2. Multi-lag (`[-400ms, +400ms]`, 21 discrete lags @ 40ms) cross-correlation distribution yielding
-     both zero-lag lock probability `P_zero(t)` and entropy-based synchronizability `P_syncable(t)`
-     so off-screen voiceovers and steady background music produce low `P_sync(t) = P_zero * P_syncable`.
-  3. Co-occurring face spatial explaining-away: when competitor faces appear in the same frame,
-     lateral competitive inhibition suppresses non-speaking smiling/nodding target faces.
+Vectorized 21-lag (`[-400ms, +400ms]`) sliding cross-correlation & spatial competitive inhibition.
 """
 from __future__ import annotations
 
@@ -32,6 +24,8 @@ class ASDSyncScores:
 
 def _speech_band_envelope_25hz(audio_16k: np.ndarray, n_frames: int) -> np.ndarray:
     """Compute 25Hz (640-sample frame) speech-formant (`300–3400 Hz`) log-energy modulation envelope."""
+    if n_frames <= 0:
+        return np.zeros(0, dtype=np.float32)
     spf = 640
     exact = n_frames * spf
     wav = np.zeros(exact, dtype=np.float32)
@@ -42,8 +36,7 @@ def _speech_band_envelope_25hz(audio_16k: np.ndarray, n_frames: int) -> np.ndarr
     band = sig.sosfiltfilt(sos, wav).astype(np.float32) if len(wav) > 64 else wav
     frames = band.reshape(n_frames, spf)
     rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1) + 1e-10)
-    log_env = np.log10(rms + 1e-6).astype(np.float32)
-    return log_env
+    return np.log10(rms + 1e-6).astype(np.float32)
 
 
 def _competitor_mouth_activity_25hz(
@@ -54,7 +47,7 @@ def _competitor_mouth_activity_25hz(
     T, H, W = frames_rgb.shape[:3]
     max_comp = max((len(c) for c in tracked.competitor_detections), default=0)
     n_tracks = min(3, max_comp)
-    if n_tracks == 0:
+    if n_tracks == 0 or T == 0:
         return []
 
     curves = [np.zeros(T, dtype=np.float32) for _ in range(n_tracks)]
@@ -84,20 +77,26 @@ def _sliding_multilag_sync(
     max_lag: int = 10,
     softmax_temp: float = 5.5,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute 21-lag (`-10..+10` frames = `±400ms`) sliding synchrony & synchronizability at 25Hz."""
+    """Vectorized 21-lag (`-10..+10` frames = `±400ms`) sliding synchrony & synchronizability at 25Hz."""
     T = len(lip_signal)
     p_zero = np.zeros(T, dtype=np.float32)
     p_syncable = np.zeros(T, dtype=np.float32)
     raw_zero_corr = np.zeros(T, dtype=np.float32)
+    if T < 6:
+        return p_zero, p_syncable, raw_zero_corr
 
-    # First-order modulation emphasizes syllabic opening/closing transitions (3–7 Hz)
     dlip = np.gradient(lip_signal.astype(np.float64))
     daud = np.gradient(aud_env.astype(np.float64))
 
-    lags = list(range(-max_lag, max_lag + 1))
+    lags = np.arange(-max_lag, max_lag + 1, dtype=np.int32)
     n_lags = len(lags)
     max_entropy = float(np.log(n_lags))
     half_w = win_frames // 2
+
+    # Pre-build (n_lags, T) shifted audio gradient matrix so inner lag loop is a single BLAS matmul!
+    t_grid = np.arange(T, dtype=np.int32)[None, :] + lags[:, None]
+    daud_shifted = daud[np.clip(t_grid, 0, T - 1)]  # (n_lags, T)
+    center_mask = np.abs(lags) <= 2
 
     for t in range(T):
         if not present_mask[t]:
@@ -109,33 +108,26 @@ def _sliding_multilag_sync(
         v_seg = dlip[s0:s1]
         v_std = float(np.std(v_seg))
         if v_std < 1e-4:
-            # Mouth is motionless -> zero synchrony with any ongoing speech!
             continue
-        v_norm = (v_seg - float(np.mean(v_seg))) / v_std
+        v_norm = (v_seg - float(np.mean(v_seg))) / v_std  # (W,)
 
+        a_segs = daud_shifted[:, s0:s1]  # (n_lags, W)
+        a_means = np.mean(a_segs, axis=1, keepdims=True)
+        a_stds = np.std(a_segs, axis=1)
+        valid_a = a_stds >= 1e-5
         corrs = np.zeros(n_lags, dtype=np.float64)
-        for li, lag in enumerate(lags):
-            a_idx = np.clip(np.arange(s0, s1) + lag, 0, T - 1)
-            a_seg = daud[a_idx]
-            a_std = float(np.std(a_seg))
-            if a_std < 1e-5:
-                corrs[li] = 0.0
-            else:
-                a_norm = (a_seg - float(np.mean(a_seg))) / a_std
-                corrs[li] = float(np.mean(v_norm * a_norm))
+        if np.any(valid_a):
+            a_norm = (a_segs[valid_a] - a_means[valid_a]) / a_stds[valid_a, None]
+            corrs[valid_a] = (a_norm @ v_norm) / float(s1 - s0)
 
-        # Softmax over 21 discrete lags ([-400ms, +400ms])
         logits = softmax_temp * corrs
         logits -= float(np.max(logits))
         probs = np.exp(logits)
         probs /= float(np.sum(probs)) + 1e-12
 
-        # Zero-offset neighborhood: |lag| <= 2 frames (+-80ms physical lip-to-voice tolerance)
-        center_mask = [abs(lg) <= 2 for lg in lags]
         pz = float(np.sum(probs[center_mask]))
         ent = -float(np.sum(probs * np.log(probs + 1e-12)))
         psync_able = float(np.clip(1.0 - (ent / max_entropy), 0.0, 1.0))
-        # Rescale synchronizability so decisive phase-lock maps cleanly into [0.55, 0.98]
         psync_cal = float(np.clip(2.2 * psync_able, 0.0, 1.0))
         zero_c = float(np.max(corrs[center_mask]))
 
@@ -154,10 +146,12 @@ def score_multicontext_asd_and_sync(
     visual_track: StabilizedVisualTrack,
 ) -> ASDSyncScores:
     """Compute 25Hz multi-context `P_asd(t)`, `P_asd_other(t)`, and `P_sync(t)` with spatial inhibition."""
-    T = visual_track.face_rgb.shape[0]
-    aud_env = _speech_band_envelope_25hz(audio_16k, T)
+    T = int(visual_track.face_rgb.shape[0])
+    if T == 0:
+        z = np.zeros(0, dtype=np.float32)
+        return ASDSyncScores(z, z.copy(), z.copy(), z.copy())
 
-    # Combine MAR aperture + mouth ROI frame-to-frame optical modulation (robust to profile views)
+    aud_env = _speech_band_envelope_25hz(audio_16k, T)
     m_float = visual_track.mouth_gray.astype(np.float32) / 255.0
     roi_flux = np.zeros(T, dtype=np.float32)
     if T > 1:
@@ -169,36 +163,30 @@ def score_multicontext_asd_and_sync(
         lip_composite, aud_env, visual_track.target_present
     )
 
-    # Normalize acoustic activity likelihood from speech-band energy relative to clip floor
     e_p15 = float(np.percentile(aud_env, 15))
     aud_act = np.clip((aud_env - max(e_p15, -4.2)) / 1.4, 0.0, 1.0)
 
-    # Lip motion activity score with over-activation penalty when synchrony is absent (GateFusion OPP)
     lip_act = np.clip((visual_track.lip_motion_energy * 18.0) + (roi_flux * 8.0), 0.0, 1.0)
     raw_target_asd = visual_track.target_present.astype(np.float32) * (
         0.45 * p_sync + 0.30 * lip_act * aud_act + 0.25 * zero_corr * aud_act
     )
-    # Over-activation penalty: if lip moves strongly but phase-lock `p_sync < 0.25`, penalize score!
     opp_mask = (lip_act > 0.35) & (p_sync < 0.25)
     raw_target_asd = np.where(opp_mask, raw_target_asd * 0.45, raw_target_asd)
 
-    # Evaluate co-occurring competitor faces for spatial explaining-away (LoCoNet / CAST-ASD principle)
     comp_curves = _competitor_mouth_activity_25hz(frames_rgb, tracked)
     p_other_max = np.zeros(T, dtype=np.float32)
     for c_curve in comp_curves:
         c_present = c_curve > 0.0
         c_sync, _, c_corr = _sliding_multilag_sync(c_curve, aud_env, c_present)
-        c_flux = np.abs(np.gradient(c_curve))
+        c_flux = np.abs(np.gradient(c_curve)) if T > 1 else np.zeros(T, dtype=np.float32)
         c_asd = c_present.astype(np.float32) * (
             0.50 * c_sync + 0.30 * np.clip(c_flux * 18.0, 0.0, 1.0) * aud_act + 0.20 * c_corr * aud_act
         )
         p_other_max = np.maximum(p_other_max, c_asd.astype(np.float32))
 
-    # Lateral competitive suppression when a co-occurring face strongly explains the audio
     dominance_gap = np.maximum(0.0, p_other_max - raw_target_asd)
     p_asd_target = np.clip(raw_target_asd * (1.0 - 0.65 * dominance_gap) * 1.25, 0.0, 1.0).astype(np.float32)
 
-    # 3-frame median smoothing removes single-frame spikes while keeping 40ms frame resolution
     if T >= 3:
         p_asd_target = sig.medfilt(p_asd_target, kernel_size=3).astype(np.float32)
         p_sync = sig.medfilt(p_sync, kernel_size=3).astype(np.float32)

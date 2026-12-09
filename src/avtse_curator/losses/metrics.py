@@ -1,4 +1,4 @@
-"""Long-Form AV-TSE Evaluation Metrics: Active SI-SDRi/SDR & Silent Suppression (`FER`, `CSR`, `ESR_dB`)."""
+"""Long-Form AV-TSE Evaluation Metrics: Active SI-SDRi/SDR & Silent Suppression + 4-Regime Breakdown."""
 from __future__ import annotations
 
 import math
@@ -10,6 +10,8 @@ def compute_si_sdr_db(est: np.ndarray, ref: np.ndarray, eps: float = 1e-8) -> fl
     """Scale-Invariant SDR (dB) strictly evaluated on active target speech intervals (`||ref|| > 0`)."""
     s = np.asarray(ref, dtype=np.float64).reshape(-1)
     sh = np.asarray(est, dtype=np.float64).reshape(-1)
+    if s.shape != sh.shape:
+        raise ValueError(f"Shape mismatch in compute_si_sdr_db: {sh.shape} vs {s.shape}")
     s = s - np.mean(s)
     sh = sh - np.mean(sh)
     s_energy = float(np.sum(s**2))
@@ -29,27 +31,49 @@ def compute_scale_sensitive_sdr_db(est: np.ndarray, ref: np.ndarray, eps: float 
     return float(10.0 * math.log10((num + eps) / den))
 
 
+def _windowed_csr_and_fer(
+    est_sil: np.ndarray,
+    mix_sil: np.ndarray,
+    *,
+    win_samples: int = 16000,
+    min_tail_samples: int = 4000,
+    pass_suppression_db: float = 25.0,
+) -> tuple[float, float]:
+    n_total = len(est_sil)
+    if n_total == 0:
+        return 1.0, 0.0
+    slices: list[tuple[int, int]] = []
+    pos = 0
+    while pos + win_samples <= n_total:
+        slices.append((pos, pos + win_samples))
+        pos += win_samples
+    if (n_total - pos) >= min_tail_samples or not slices:
+        slices.append((pos, n_total))
+
+    passed = 0
+    for s0, s1 in slices:
+        ew = est_sil[s0:s1]
+        mw = mix_sil[s0:s1]
+        pe = float(np.mean(ew**2)) + 1e-12
+        pm = float(np.mean(mw**2)) + 1e-12
+        att_db = 10.0 * math.log10(pm / pe)
+        if att_db >= float(pass_suppression_db) or (10.0 * math.log10(pe) <= -55.0):
+            passed += 1
+    csr = round(passed / float(len(slices)), 4)
+    return csr, round(1.0 - csr, 4)
+
+
 def evaluate_longform_avtse_episode(
     est_audio: np.ndarray,
     target_audio: np.ndarray,
     mixture_audio: np.ndarray,
     target_pvad_25hz: np.ndarray,
     *,
+    regime_25hz: np.ndarray | None = None,
     samples_per_frame: int = 640,
     silence_pass_suppression_db: float = 25.0,
 ) -> dict[str, float | None]:
-    """Evaluate both active extraction fidelity (`SQ+SS`) and silent crosstalk suppression (`QS+QQ`).
-
-    Metrics returned:
-      - `active_si_sdri_db`         : SI-SDR improvement over raw mixture on active frames.
-      - `active_sdr_db`             : Scale-sensitive SDR on active frames.
-      - `silent_output_power_dbfs`  : Mean output energy `10*log10(mean(y_hat^2))` on `QS+QQ` frames.
-      - `silent_esr_db`             : Energy Suppression Ratio `10*log10(||x_mix||^2 / ||y_hat||^2)`
-                                      measuring how many dB interfering speech/noise was attenuated!
-      - `quiet_csr`                 : Correct Suppression Rate — fraction of 1-second silent windows
-                                      attenuated by `>= silence_pass_suppression_db` (default 25 dB).
-      - `fer`                       : False Extraction Rate (`1.0 - quiet_csr`).
-    """
+    """Evaluate active extraction fidelity (`SQ+SS`), silent suppression (`QS+QQ`), and 4-regime breakdown."""
     spf = int(samples_per_frame)
     T_f = len(target_pvad_25hz)
     T_s = T_f * spf
@@ -82,25 +106,11 @@ def evaluate_longform_avtse_episode(
         p_mix = float(np.mean(mix_sil**2)) + 1e-12
         silent_dbfs = round(10.0 * math.log10(p_est), 2)
         silent_esr_db = round(10.0 * math.log10(p_mix / p_est), 2)
+        quiet_csr, fer = _windowed_csr_and_fer(
+            est_sil, mix_sil, pass_suppression_db=silence_pass_suppression_db
+        )
 
-        # Windowed 1.0s (16000-sample) False Extraction Rate (FER) & Correct Suppression Rate (CSR)
-        win = 16000
-        n_w = max(1, len(est_sil) // win)
-        passed = 0
-        for w_i in range(n_w):
-            ew = est_sil[w_i * win : (w_i + 1) * win]
-            mw = mix_sil[w_i * win : (w_i + 1) * win]
-            if ew.size == 0:
-                continue
-            pe = float(np.mean(ew**2)) + 1e-12
-            pm = float(np.mean(mw**2)) + 1e-12
-            att_db = 10.0 * math.log10(pm / pe)
-            if att_db >= float(silence_pass_suppression_db) or (10.0 * math.log10(pe) <= -55.0):
-                passed += 1
-        quiet_csr = round(passed / float(n_w), 4)
-        fer = round(1.0 - quiet_csr, 4)
-
-    return {
+    out: dict[str, float | None] = {
         "active_si_sdri_db": active_si_sdri,
         "active_sdr_db": active_sdr,
         "silent_output_power_dbfs": silent_dbfs,
@@ -108,3 +118,35 @@ def evaluate_longform_avtse_episode(
         "quiet_csr": quiet_csr,
         "fer": fer,
     }
+
+    if regime_25hz is not None and len(regime_25hz) >= T_f:
+        reg = np.asarray(regime_25hz[:T_f], dtype=np.int64)
+        for reg_code, prefix in ((1, "sq"), (2, "ss")):
+            m_s = np.repeat(reg == reg_code, spf)
+            if np.sum(m_s) >= spf and float(np.sum(tar[m_s] ** 2)) > 1e-7:
+                out[f"{prefix}_si_sdri_db"] = round(
+                    compute_si_sdr_db(est[m_s], tar[m_s]) - compute_si_sdr_db(mix[m_s], tar[m_s]), 3
+                )
+            else:
+                out[f"{prefix}_si_sdri_db"] = None
+
+        qs_s = np.repeat(reg == 3, spf)
+        if np.sum(qs_s) >= spf:
+            pe_qs = float(np.mean(est[qs_s] ** 2)) + 1e-12
+            pm_qs = float(np.mean(mix[qs_s] ** 2)) + 1e-12
+            out["qs_esr_db"] = round(10.0 * math.log10(pm_qs / pe_qs), 2)
+            _, qs_fer = _windowed_csr_and_fer(
+                est[qs_s], mix[qs_s], pass_suppression_db=silence_pass_suppression_db
+            )
+            out["qs_fer"] = qs_fer
+        else:
+            out["qs_esr_db"] = None
+            out["qs_fer"] = None
+
+        qq_s = np.repeat(reg == 0, spf)
+        if np.sum(qq_s) >= spf:
+            out["qq_output_power_dbfs"] = round(10.0 * math.log10(float(np.mean(est[qq_s] ** 2)) + 1e-12), 2)
+        else:
+            out["qq_output_power_dbfs"] = None
+
+    return out
