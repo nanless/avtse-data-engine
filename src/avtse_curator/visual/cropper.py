@@ -141,19 +141,33 @@ def _compute_mar_from_detection(det: FaceDetection | None, mouth_gray_patch: np.
 
 
 def _detect_crop_lip_occlusion(warped_rgb: np.ndarray, pts5: np.ndarray) -> tuple[int, float]:
-    dl = float(np.linalg.norm(pts5[2] - pts5[0]))
-    dr = float(np.linalg.norm(pts5[2] - pts5[1]))
-    if abs(dl - dr) / (dl + dr + 1e-5) > 0.64:
-        return OCCLUSION_TURN_AWAY, 0.92
+    # Signed horizontal projection of nose tip onto eye-to-eye axis (true 3D yaw proxy; 0=frontal, >=0.72=~50+ deg)
+    eye_vec = pts5[1] - pts5[0]
+    eye_dist = float(np.linalg.norm(eye_vec))
+    if eye_dist > 1e-4:
+        eye_mid = 0.5 * (pts5[0] + pts5[1])
+        u_eye = eye_vec / eye_dist
+        yaw_asym = abs(float(np.dot(pts5[2] - eye_mid, u_eye))) / (0.5 * eye_dist)
+        if yaw_asym > 0.72:
+            return OCCLUSION_TURN_AWAY, 0.92
     H, W = warped_rgb.shape[:2]
-    chk1 = warped_rgb[int(0.30 * H) : int(0.48 * H), int(0.18 * W) : int(0.38 * W)].astype(np.float32)
-    chk2 = warped_rgb[int(0.30 * H) : int(0.48 * H), int(0.62 * W) : int(0.82 * W)].astype(np.float32)
-    if chk1.size == 0 or chk2.size == 0:
+    # Sample pure-skin reference from forehead + outer mid-cheeks (strictly excluding eyes/brows/glasses at 0.34H..0.49H!)
+    forehead = warped_rgb[int(0.16 * H) : int(0.29 * H), int(0.30 * W) : int(0.70 * W)].reshape(-1, 3)
+    chk_l = warped_rgb[int(0.50 * H) : int(0.60 * H), int(0.10 * W) : int(0.24 * W)].reshape(-1, 3)
+    chk_r = warped_rgb[int(0.50 * H) : int(0.60 * H), int(0.76 * W) : int(0.90 * W)].reshape(-1, 3)
+    ref_parts = [p for p in (forehead, chk_l, chk_r) if p.size > 0]
+    if not ref_parts:
         return OCCLUSION_NONE, 0.0
-    skin_mu = 0.5 * (np.mean(chk1, axis=(0, 1)) + np.mean(chk2, axis=(0, 1)))
-    my0, my1, mx0, mx1 = int(0.54 * H), int(0.94 * H), int(0.24 * W), int(0.76 * W)
+    skin_mu = np.median(np.concatenate(ref_parts, axis=0).astype(np.float32), axis=0)
+    # Tighter mouth ROI excluding neck/collar below 0.90H
+    my0, my1, mx0, mx1 = int(0.58 * H), int(0.90 * H), int(0.24 * W), int(0.76 * W)
     ym, xm = (my0 + my1) // 2, (mx0 + mx1) // 2
-    quads = [warped_rgb[my0:ym, mx0:xm], warped_rgb[my0:ym, xm:mx1], warped_rgb[ym:my1, mx0:xm], warped_rgb[ym:my1, xm:mx1]]
+    quads = [
+        warped_rgb[my0:ym, mx0:xm],
+        warped_rgb[my0:ym, xm:mx1],
+        warped_rgb[ym:my1, mx0:xm],
+        warped_rgb[ym:my1, xm:mx1],
+    ]
     anom = 0
     for q in quads:
         if q.size == 0:
@@ -205,10 +219,6 @@ def extract_stabilized_visual_track(
             continue
         w_img = cv2.warpAffine(frames_rgb[t], m_aff, (crop_size, crop_size), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
         ot, os_val = _detect_crop_lip_occlusion(w_img, pts)
-        if ot in (OCCLUSION_HALF, OCCLUSION_FULL):
-            m_up, _ = cv2.estimateAffinePartial2D(pts[:3], dst[:3])
-            if m_up is not None:
-                w_img = cv2.warpAffine(frames_rgb[t], m_up, (crop_size, crop_size), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
         frgb[t], occ_t[t], occ_s[t] = w_img, ot, os_val
         mp = cv2.cvtColor(w_img[max(0, myc - hm) : min(crop_size, myc + hm), max(0, mxc - hm) : min(crop_size, mxc + hm)], cv2.COLOR_RGB2GRAY)
         mr = cv2.resize(mp, (mouth_roi_size, mouth_roi_size), interpolation=cv2.INTER_LINEAR)

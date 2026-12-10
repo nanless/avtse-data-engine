@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -230,12 +231,87 @@ class VolumeMediaReader:
             d_wav = self._pread_verified(wav_mem, tmp_wav)
             yield Path(tmp_mp4.name), Path(tmp_wav.name), d_mp4, d_wav
 
-    def decode_clip_25fps_16k(self, clip_key: str) -> DecodedAVClip:
-        """Stage & decode a conformed pair with strict `1 frame == 640 samples` zero-drift alignment."""
+    def _pread_bytes_verified(self, member: ConformedMember) -> tuple[bytes, str]:
+        """Read & SHA-256-verify a tar member directly into RAM via stateless `os.pread` (zero disk writes)."""
+        remaining = member.size
+        offset = member.offset
+        buf = bytearray(member.size)
+        view = memoryview(buf)
+        pos = 0
+        hasher = hashlib.sha256()
+        while remaining > 0:
+            chunk = os.pread(self.fd, min(PREAD_BLOCK_BYTES, remaining), offset)
+            if not chunk:
+                raise OSError(f"Short os.pread on {member.rel_name} at offset {offset}")
+            n = len(chunk)
+            view[pos : pos + n] = chunk
+            hasher.update(chunk)
+            pos += n
+            remaining -= n
+            offset += n
+        digest = hasher.hexdigest()
+        if digest != member.sha256:
+            raise ValueError(
+                f"SHA-256 mismatch for {member.rel_name}: expected {member.sha256}, got {digest}"
+            )
+        return bytes(buf), digest
+
+    def read_pair_bytes(self, clip_key: str) -> tuple[bytes, bytes, str, str]:
+        """Read verified `(mp4_bytes, wav_bytes, mp4_sha256, wav_sha256)` directly into RAM (thread-safe)."""
+        mp4_k = f"mp4/{clip_key}.mp4"
+        wav_k = f"wav/{clip_key}.wav"
+        if mp4_k not in self.index or wav_k not in self.index:
+            raise KeyError(f"Clip {clip_key!r} missing MP4 or WAV member in volume index")
+        mp4_b, d_mp4 = self._pread_bytes_verified(self.index[mp4_k])
+        wav_b, d_wav = self._pread_bytes_verified(self.index[wav_k])
+        return mp4_b, wav_b, d_mp4, d_wav
+
+    def decode_clip_25fps_16k(self, clip_key: str, *, use_memory_io: bool = True) -> DecodedAVClip:
+        """Decode a conformed pair with strict `1 frame == 640 samples` zero-drift alignment (zero-disk RAM default)."""
+        if use_memory_io:
+            mp4_b, wav_b, d_mp4, d_wav = self.read_pair_bytes(clip_key)
+            return decode_pair_bytes_25fps_16k(
+                mp4_b, wav_b, clip_key=clip_key, mp4_sha256=d_mp4, wav_sha256=d_wav
+            )
         with self.stage_pair(clip_key) as (mp4_p, wav_p, d_mp4, d_wav):
             return decode_local_pair_25fps_16k(
                 mp4_p, wav_p, clip_key=clip_key, mp4_sha256=d_mp4, wav_sha256=d_wav
             )
+
+
+def decode_pair_bytes_25fps_16k(
+    mp4_bytes: bytes,
+    wav_bytes: bytes,
+    *,
+    clip_key: str,
+    mp4_sha256: str = "",
+    wav_sha256: str = "",
+    target_fps: int = 25,
+    target_sr: int = 16000,
+    window_start_sec: float = 0.0,
+    window_end_sec: float | None = None,
+    allow_generic_stem: bool = False,
+    group_id_override: str | None = None,
+    audio_already_aligned_to_v0: bool = False,
+    audio_window_pre_sliced: bool = False,
+) -> DecodedAVClip:
+    """Zero-disk in-memory `io.BytesIO` decoder onto the exact PTS-locked 25fps/16kHz (640 spf) grid."""
+    return _decode_av_sources_25fps_16k(
+        io.BytesIO(mp4_bytes),
+        io.BytesIO(wav_bytes),
+        src_desc=clip_key,
+        clip_key=clip_key,
+        mp4_sha256=mp4_sha256,
+        wav_sha256=wav_sha256,
+        target_fps=target_fps,
+        target_sr=target_sr,
+        window_start_sec=window_start_sec,
+        window_end_sec=window_end_sec,
+        allow_generic_stem=allow_generic_stem,
+        group_id_override=group_id_override,
+        audio_already_aligned_to_v0=audio_already_aligned_to_v0,
+        audio_window_pre_sliced=audio_window_pre_sliced,
+    )
 
 
 def decode_local_pair_25fps_16k(
@@ -251,16 +327,48 @@ def decode_local_pair_25fps_16k(
     window_end_sec: float | None = None,
     allow_generic_stem: bool = False,
     group_id_override: str | None = None,
+    audio_already_aligned_to_v0: bool = False,
+    audio_window_pre_sliced: bool = False,
 ) -> DecodedAVClip:
-    """Decode local MP4 + WAV onto an exact PTS-synchronized 25fps / 16kHz (640 samples/frame) grid.
+    """Decode local MP4 + WAV onto an exact PTS-synchronized 25fps / 16kHz (640 samples/frame) grid."""
+    return _decode_av_sources_25fps_16k(
+        str(mp4_path),
+        str(wav_path),
+        src_desc=str(mp4_path),
+        clip_key=clip_key,
+        mp4_sha256=mp4_sha256,
+        wav_sha256=wav_sha256,
+        target_fps=target_fps,
+        target_sr=target_sr,
+        window_start_sec=window_start_sec,
+        window_end_sec=window_end_sec,
+        allow_generic_stem=allow_generic_stem,
+        group_id_override=group_id_override,
+        audio_already_aligned_to_v0=audio_already_aligned_to_v0,
+        audio_window_pre_sliced=audio_window_pre_sliced,
+    )
 
-    Fixes two subtle A/V alignment bugs common in PyAV/OpenCV pipelines:
-      1. Preserves sub-500ms container start-PTS offset (`0.0 <= t0_pts <= 0.50s`, e.g. B-frame CTS
-         muxing offset relative to `t=0` audio) rather than blindly subtracting `t0_pts`, rebasing
-         only un-zeroed transport-stream clocks (`|t0_pts| > 0.50s`).
-      2. Supports exact `[window_start_sec, window_end_sec]` seeking & slicing for 30-60min long
-         corpora (`CANDOR`, `RoomReader`) without decoding the full file into memory.
-    """
+
+def _decode_av_sources_25fps_16k(
+    mp4_src: str | io.BytesIO,
+    wav_src: str | io.BytesIO,
+    *,
+    src_desc: str,
+    clip_key: str,
+    mp4_sha256: str = "",
+    wav_sha256: str = "",
+    target_fps: int = 25,
+    target_sr: int = 16000,
+    window_start_sec: float = 0.0,
+    window_end_sec: float | None = None,
+    allow_generic_stem: bool = False,
+    group_id_override: str | None = None,
+    audio_already_aligned_to_v0: bool = False,
+    audio_window_pre_sliced: bool = False,
+) -> DecodedAVClip:
+    if int(target_fps) <= 0 or int(target_sr) <= 0 or (int(target_sr) % int(target_fps) != 0):
+        raise ValueError(f"target_sr ({target_sr}) must be a positive integer multiple of target_fps ({target_fps})")
+
     stem = clip_key.split("/")[-1]
     if allow_generic_stem:
         try:
@@ -280,20 +388,22 @@ def decode_local_pair_25fps_16k(
     if win_s1 is not None and win_s1 <= win_s0:
         raise ValueError(f"window_end_sec ({win_s1}) must exceed window_start_sec ({win_s0})")
 
-    samples_per_frame = target_sr // target_fps  # 640
+    samples_per_frame = int(target_sr) // int(target_fps)  # 640
 
-    # 1. Decode audio (seeking directly inside soundfile when slicing a sub-window of a long WAV)
-    info = sf.info(str(wav_path))
-    sr_in = int(info.samplerate)
-    aud_start_frame = int(round(win_s0 * sr_in))
-    aud_stop_frame = int(round(win_s1 * sr_in)) if win_s1 is not None else None
-    wav_raw, _ = sf.read(
-        str(wav_path),
-        start=min(aud_start_frame, info.frames),
-        stop=min(aud_stop_frame, info.frames) if aud_stop_frame is not None else None,
-        dtype="float32",
-        always_2d=True,
-    )
+    # 1. Decode audio (supports both filesystem path and in-memory BytesIO)
+    with sf.SoundFile(wav_src) as sfile:
+        sr_in = int(sfile.samplerate)
+        total_sf_frames = int(sfile.frames)
+        if audio_window_pre_sliced:
+            aud_start_frame = 0
+            aud_stop_frame = int(round((win_s1 - win_s0) * sr_in)) if win_s1 is not None else total_sf_frames
+        else:
+            aud_start_frame = int(round(win_s0 * sr_in))
+            aud_stop_frame = int(round(win_s1 * sr_in)) if win_s1 is not None else total_sf_frames
+        s0_clamped = min(max(0, aud_start_frame), total_sf_frames)
+        s1_clamped = min(max(s0_clamped, aud_stop_frame), total_sf_frames)
+        sfile.seek(s0_clamped)
+        wav_raw = sfile.read(frames=s1_clamped - s0_clamped, dtype="float32", always_2d=True)
     mono = wav_raw.mean(axis=1, dtype=np.float32)
     if not np.all(np.isfinite(mono)):
         mono = np.nan_to_num(mono, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
@@ -305,24 +415,40 @@ def decode_local_pair_25fps_16k(
     raw_frames: list[np.ndarray] = []
     pts_sec: list[float] = []
     orig_fps = float(target_fps)
-    with av.open(str(mp4_path)) as container:
+    with av.open(mp4_src) as container:
         if not container.streams.video:
-            raise ValueError(f"No video stream in {mp4_path}")
+            raise ValueError(f"No video stream in {src_desc}")
         vstream = container.streams.video[0]
         vstream.thread_type = "AUTO"
         if vstream.average_rate is not None and float(vstream.average_rate) > 0:
             orig_fps = float(vstream.average_rate)
 
-        if win_s0 >= 2.0 and vstream.time_base is not None:
-            seek_ts = int(max(0.0, win_s0 - 0.5) / float(vstream.time_base))
-            container.seek(seek_ts, stream=vstream, backward=True, any_frame=False)
+        stream_v0: float | None = None
+        if vstream.start_time is not None and vstream.time_base is not None:
+            stream_v0 = float(vstream.start_time * vstream.time_base)
 
         clock_rebase: float | None = None
+        if stream_v0 is not None:
+            if audio_already_aligned_to_v0:
+                clock_rebase = stream_v0
+            elif stream_v0 < 0.0 or stream_v0 > 0.50:
+                clock_rebase = stream_v0
+            else:
+                clock_rebase = 0.0
+
+        if win_s0 >= 2.0 and vstream.time_base is not None:
+            base_off = clock_rebase if clock_rebase is not None else 0.0
+            seek_sec = max(base_off, base_off + win_s0 - 0.5)
+            seek_ts = int(seek_sec / float(vstream.time_base))
+            container.seek(seek_ts, stream=vstream, backward=True, any_frame=False)
+
         for idx, frame in enumerate(container.decode(vstream)):
             t_cur = float(frame.time) if frame.time is not None else (idx / orig_fps)
             if clock_rebase is None:
-                # Preserve physical container muxing offset if within [0, 0.5s]; rebase only TS clocks
-                clock_rebase = t_cur if (win_s0 < 2.0 and (t_cur < 0.0 or t_cur > 0.50)) else 0.0
+                if audio_already_aligned_to_v0 and win_s0 < 2.0:
+                    clock_rebase = t_cur
+                else:
+                    clock_rebase = t_cur if (win_s0 < 2.0 and (t_cur < 0.0 or t_cur > 0.50)) else 0.0
             t_rel = t_cur - clock_rebase
             if t_rel + (0.5 / max(orig_fps, 1.0)) < win_s0:
                 continue
@@ -332,7 +458,7 @@ def decode_local_pair_25fps_16k(
             pts_sec.append(max(0.0, t_rel - win_s0))
 
     if not raw_frames:
-        raise ValueError(f"Zero video frames decoded from {mp4_path} in window [{win_s0}, {win_s1}]")
+        raise ValueError(f"Zero video frames decoded from {src_desc} in window [{win_s0}, {win_s1}]")
 
     aud_dur_s = len(mono) / float(target_sr)
     vid_dur_s = pts_sec[-1] + (1.0 / max(orig_fps, 1.0))

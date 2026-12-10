@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "avtse-data-engine"
-version = "2.1.0"
+version = "2.2.0"
 description = "Unified Multi-Corpus Long-Form Audio-Visual Target Speaker Extraction (AV-TSE) Data Curation, Tri-Modal 25Hz Active-Speaker Arbitration, Clean Vocal Purification, and 4-State Dynamic Mixing Engine (AVSpeech, VoxCeleb2, LRS3, CANDOR, RoomReader & Wild Video Corpora)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -56,7 +56,12 @@ dev = [
 avtse-download-models = "avtse_curator.cli:main_download_models"
 avtse-pilot-audit = "avtse_curator.cli:main_pilot_audit"
 avtse-curate-corpus = "avtse_curator.cli:main_curate_shard"
+avtse-curate-fleet = "avtse_curator.cli:main_curate_fleet"
 avtse-inspect-corpora = "avtse_curator.cli:main_inspect_corpora"
+avtse-inspect-html = "avtse_curator.cli:main_inspect_html"
+avtse-build-benchmark = "avtse_curator.cli:main_build_benchmark"
+avtse-eval-benchmark = "avtse_curator.cli:main_eval_benchmark"
+avtse-omni-audit = "avtse_curator.cli:main_omni_audit"
 avtse-verify-e2e = "avtse_curator.cli:main_verify_e2e"
 
 [tool.setuptools.packages.find]

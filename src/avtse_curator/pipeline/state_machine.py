@@ -366,9 +366,9 @@ def run_trimodal_25hz_fsm(
         vis
         & (p_vad >= float(c_ac.get("vad_min", 0.55)))
         & (p_ovl < float(c_ac.get("ovl_max", 0.28)))
-        & (p_asd >= float(c_ac.get("asd_min", 0.60)))
-        & (p_sync >= float(c_ac.get("sync_min", 0.50)))
-        & (s_sv >= float(c_ac.get("sv_min", 0.52)))
+        & (p_asd >= float(c_ac.get("asd_min", 0.48)))
+        & (p_sync >= float(c_ac.get("sync_min", 0.44)))
+        & (s_sv >= float(c_ac.get("sv_min", 0.46)))
     )
     raw_a_ovl = (
         vis

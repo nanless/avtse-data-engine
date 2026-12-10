@@ -19,9 +19,27 @@ import scipy.signal as sig
 @dataclass
 class RoomRIRBundle:
     rt60_s: float
-    target_rir_full: np.ndarray    # float32 (L_rir,)
-    target_rir_early: np.ndarray   # float32 (L_rir,) zeroed after direct_idx + early_ms
+    target_rir_full: np.ndarray    # float32 (L_rir,) normalized by ||h_early||_2
+    target_rir_early: np.ndarray   # float32 (L_rir,) zeroed after direct_idx + early_ms, ||h_early||_2 == 1
     interferer_rirs: list[np.ndarray]
+
+    @property
+    def target_rir_full_unit(self) -> np.ndarray:
+        """Unit-energy full target RIR (`||h_full_unit||_2 == 1.0`) for `preserve_full` natural-reverb mode."""
+        h = self.target_rir_full.astype(np.float64)
+        n = max(float(np.linalg.norm(h)), 1e-8)
+        return (h / n).astype(np.float32)
+
+
+def estimate_rt60_from_c50_db(c50_db: float) -> float:
+    """Estimate equivalent room RT60 (seconds) from clarity C50 (dB) via Sabine exponential decay.
+
+    `C50 = 10 * log10((1 - exp(-13.8155 * 0.05 / RT60)) / exp(-13.8155 * 0.05 / RT60))`
+    `=> RT60 = 0.69078 / ln(1 + 10^(C50 / 10))`. Clamped to realistic indoor `[0.15, 0.90]` s.
+    """
+    c50 = float(np.clip(c50_db, -10.0, 40.0))
+    rt60 = 0.69078 / float(np.log1p(10.0 ** (c50 / 10.0)))
+    return round(float(np.clip(rt60, 0.15, 0.90)), 3)
 
 
 def _align_and_split_target_rir(
@@ -74,7 +92,10 @@ def _analytical_room_rir(
         h[d_idx:] += tail_noise
         return h
 
-    h_tar, h_early = _align_and_split_target_rir(_make_raw(float(rng.uniform(0.8, 2.5))), early_samps=early_samps)
+    max_lead = max(1, int(round(0.002 * sr)))
+    h_tar, h_early = _align_and_split_target_rir(
+        _make_raw(float(rng.uniform(0.8, 2.5))), early_samps=early_samps, max_direct_lead_samps=max_lead
+    )
     interfs: list[np.ndarray] = []
     for _ in range(n_interferers):
         ri = _make_raw(float(rng.uniform(1.0, 3.8)))
@@ -136,7 +157,10 @@ def sample_shared_room_rirs(
 
         room.compute_rir()
         rirs = [np.asarray(room.rir[0][k], dtype=np.float32) for k in range(1 + int(n_interferers))]
-        h_tar, h_early = _align_and_split_target_rir(rirs[0], early_samps=early_samps)
+        max_lead = max(1, int(round(0.002 * sr)))
+        h_tar, h_early = _align_and_split_target_rir(
+            rirs[0], early_samps=early_samps, max_direct_lead_samps=max_lead
+        )
         h_interfs = [
             (r / max(float(np.linalg.norm(r)), 1e-8)).astype(np.float32)
             for r in rirs[1:]

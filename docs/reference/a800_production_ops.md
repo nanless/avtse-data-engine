@@ -1,0 +1,55 @@
+# 双卡 A800（`dev_a800_2gpus`）生产运维与资产清单
+
+---
+
+## 一、主机硬件与存储红线
+
+| 资源 | 实测配置 | 运维红线 |
+| :--- | :--- | :--- |
+| **GPU** | `2 × NVIDIA A800-SXM4-80GB`（CUDA 12.8） | 单 Worker 显存 ~4–5 GiB；推荐每卡开 4–5 路并发（共 8–10 路） |
+| **CPU / 内存** | 128 逻辑核 / **503 GiB RAM**（可用 463 GiB） | 每 Worker 限 `OMP_NUM_THREADS=4`、`cv2.setNumThreads(2)`；AVSpeech `.tar` 走纯内存 `BytesIO` 零磁盘写 |
+| **系统盘 `/`** | 370G（**仅剩 24G，94% 已用** ⚠️） | **严禁向 `/` 或 `/tmp` 写缓存、临时文件或产物！** `TMPDIR` 与 `--basetemp` 绑定仓库 `.tmp` / `.pytest_tmp` |
+| **`/root/group-shared`** | 1.1P（可用 **106T**） | 生产产物、模型权重、基准测试集与暂存目录首选盘 |
+| **`/aispeech-cfs`** | 300T（可用 14T，只读冷库） | 全部原始冷存储语料严禁写入或原地解压 |
+
+---
+
+## 二、本机已落盘可直接复用的黄金资产一览
+
+### 1. 语料与声学库
+- **大规模野生底池**：`AVSpeech`（`2.4T` 161 卷 `.tar`）、`VoxCeleb2`（`1.3T` + 热盘 `622G`）、`LRS2/LRS3/MuAViC`（`464G`）、`Chinese-Lips / Mandarin-AVSR`（`134G`）；
+- **自然多方对话（强烈优先接入！）**：**`CANDOR`（`887G`，166 个 `.zip` 1,656 场独立双轨对话）**、**`RoomReader`（`160G`，30 场多方会议）**、**`MISP`（`184G`，远场客厅/会议）**；
+- **真实世界测试基准**：`RealSSA`（`80G`，含 `faces/mouth/transcripts/metadata.jsonl`）、`Real-World-AVSE`（`8.8G`）、`UniTalk-ASD`（`101G`）、`AVCocktail`（`39G`）；
+- **真实 RIR 与三层噪声库**（`/root/group-shared/voiceprint/data/noise/`）：`OpenSLR28 RIRS_NOISES`（`1.8G`，325 条带 `room_id` 实测 RIR）、`DNS5_noise_fullband_vad_filtered`（`57G`）、`AudioSet_balanced_nohuman`（`19G`）+ `audioset_strong`（`631G`）、`musan/music`（`11G`）、`wham-noise`（`37G`）、`DEMAND-noise`（`6.7G`）。
+
+### 2. 已下载强力模型权重
+- 现行提纯核心：`Nemotron-3 Diarization`、`ReDimNet2-Plus`、`Brouhaha`、`DNSMOS`、`InsightFace buffalo_l`；
+- 可扩展升级权重（本机已下载）：`facebook/sam-audio-large`（13.8G）、`facebook/sam-audio-judge`（11.4G）、`facebook/pe-a-frame-large`（5.7G）、`Qwen3-Omni-30B-A3B-Instruct`（66G）、`nvidia/audio-flamingo-next-hf`（15.4G）、`FireRedVAD`、`Qwen3-ASR-1.7B` + `Qwen3-ForcedAligner-0.6B`、`stable_syncnet16.onnx`（1.5G）、`BiSeNet face-parsing`（`79999_iter.pth`）、`AV-HuBERT`。
+
+---
+
+## 三、`v2.2.0` 实测性能基准（双卡 A800）
+
+| 版本 | 单 Worker 稳态耗时 | 单 Worker 速度 | 纯静音废片早退耗时 | 双卡 A800 (10 Workers) 推算 | 跑完 200 万 AVSpeech |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `v2.1.0` 旧版 | `23.5–25.8 s/clip` | ~145 clips/h | `23,500 ms` | ~1,450 clips/h (6W) | ~58 天 |
+| **`v2.2.0` 现版** | **`1.88 s/clip`**（**13.7×**） | **`~1,917 clips/h`** | **`20.8 ms`**（**1,130×**） | **`~19,000–24,000 clips/h`** | **~3.5–4.4 天** |
+
+---
+
+## 四、生产并发启动模板
+
+```bash
+export TMPDIR=/root/code/github_repos/avtse-data-engine/.tmp
+source /root/miniforge3/bin/activate avtse-data-engine
+
+avtse-curate-fleet \
+  --config configs/dev_a800_2gpus.yaml \
+  --split train \
+  --gpu-ids 0,1 \
+  --workers-per-gpu 4 \
+  --cpu-threads 4 \
+  --out-dir /root/group-shared/voiceprint/data/multimodal/multimodal/audio-visual/derived/avtse_curated_v2p2 \
+  --save-assets \
+  --resume
+```

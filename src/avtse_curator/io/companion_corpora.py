@@ -82,15 +82,19 @@ def inspect_companion_corpora(
         files_found: list[Path] = []
         raw_sub = cdir / "raw"
         scan_target = raw_sub if raw_sub.is_dir() else cdir
-        for entry in sorted(scan_target.iterdir()):
-            if entry.is_file():
-                files_found.append(entry)
-            elif entry.is_dir():
-                for sub_e in sorted(entry.iterdir())[:10]:
-                    if sub_e.is_file():
-                        files_found.append(sub_e)
+        for fp in sorted(scan_target.rglob("*")):
+            try:
+                if fp.is_file():
+                    files_found.append(fp)
+            except OSError:
+                continue
 
-        total_bytes = sum(f.stat().st_size for f in files_found if f.exists())
+        total_bytes = 0
+        for f in files_found:
+            try:
+                total_bytes += f.stat().st_size
+            except OSError:
+                continue
         samples = [str(f.relative_to(cdir)) for f in files_found[:5]]
         results.append(
             CompanionCorpusStatus(

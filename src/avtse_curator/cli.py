@@ -17,6 +17,7 @@ from avtse_curator.dataset.longform_mixer import (
     CleanSpeechClipItem,
     LongFormAVTSEDataset,
     collate_avtse_batch,
+    load_curated_asset_pool,
 )
 from avtse_curator.io.companion_corpora import export_companion_inventory_json, inspect_companion_corpora
 from avtse_curator.losses.metrics import evaluate_longform_avtse_episode
@@ -118,7 +119,7 @@ def main_pilot_audit() -> None:
     ap.add_argument(
         "--corpus-type",
         default="avspeech_conformed",
-        choices=["avspeech_conformed", "directory_tree", "longform_dialog", "jsonl_manifest"],
+        choices=["avspeech_conformed", "directory_tree", "longform_dialog", "candor_zip", "roomreader", "jsonl_manifest"],
     )
     ap.add_argument("--corpus-name", default="avspeech")
     ap.add_argument("--source-path", default=None)
@@ -137,6 +138,8 @@ def main_pilot_audit() -> None:
 
         snap = ConformedColdSnapshot(args.source_path or cfg.get("paths.tos_conformed_root"))
         vols = snap.list_volumes()
+        if not vols:
+            raise SystemExit("No conformed volumes found in snapshot receipt")
         vol = vols[0]
 
     adapter = build_corpus_adapter(
@@ -196,43 +199,18 @@ class _TinyAVTSERefProbeNet(nn.Module):
 def main_verify_e2e() -> None:
     """Verify 15s–30s 4-state dynamic mixing DataLoader + SilenceAwareAVTSELoss forward/backward on GPU."""
     ap = argparse.ArgumentParser(description="Verify LongFormAVTSEDataset + SilenceAwareAVTSELoss E2E")
+    ap.add_argument("--config", default=None, help="Optional YAML config override")
     ap.add_argument("--assets-dir", default=None, help="Optional curated .npz/.target.wav directory")
     ap.add_argument("--episode-sec", type=float, default=16.0)
     ap.add_argument("--batch-size", type=int, default=2)
     args = ap.parse_args()
 
+    cfg = load_config(args.config)
     pool: list[CleanSpeechClipItem] = []
     silent_by_spk: dict[str, list[np.ndarray]] = {}
 
     if args.assets_dir and Path(args.assets_dir).is_dir():
-        import soundfile as sf
-
-        for npz_p in sorted(Path(args.assets_dir).rglob("*.npz"))[:40]:
-            data = np.load(str(npz_p))
-            grp = str(data["group_id"]) if "group_id" in data else (
-                npz_p.stem.split("__")[1] if "__" in npz_p.stem else npz_p.stem
-            )
-            if "silent_face_rgb" in data and len(data["silent_face_rgb"]) >= 4:
-                silent_by_spk.setdefault(grp, []).append(data["silent_face_rgb"])
-
-            if npz_p.name.endswith(".neg.npz"):
-                continue
-            wav_p = npz_p.with_name(npz_p.stem + ".target.wav")
-            if not wav_p.is_file():
-                continue
-            wav, _ = sf.read(str(wav_p), dtype="float32")
-            face = data["face_rgb"]
-            sil_f = data["silent_face_rgb"] if ("silent_face_rgb" in data and len(data["silent_face_rgb"]) >= 4) else None
-            if len(face) >= 25 and len(wav) >= len(face) * 640:
-                pool.append(
-                    CleanSpeechClipItem(
-                        clip_id=npz_p.stem,
-                        speaker_group_id=grp,
-                        face_rgb=face,
-                        clean_audio_16k=wav[: len(face) * 640],
-                        silent_face_rgb=sil_f,
-                    )
-                )
+        pool, silent_by_spk = load_curated_asset_pool(args.assets_dir, max_clips=40, min_frames=25)
 
     distinct_spks = {it.speaker_group_id for it in pool}
     if len(distinct_spks) < 2:
@@ -256,9 +234,12 @@ def main_verify_e2e() -> None:
                 )
             )
 
+    mix_cfg = dict(cfg.get("dynamic_mixing", {}))
+    mix_cfg["full_ta_episode_prob"] = 0.0
     ds = LongFormAVTSEDataset(
         pool,
         silent_face_by_speaker=silent_by_spk,
+        mix_cfg=mix_cfg,
         epoch_length=max(4, args.batch_size * 2),
         fixed_duration_s=args.episode_sec,
     )
@@ -275,10 +256,19 @@ def main_verify_e2e() -> None:
     vid = batch["target_video"].to(device)
     pvad = batch["target_pvad"].to(device)
     vf = batch["valid_frames_25hz"].to(device)
+    collar = batch["reverb_tail_collar_25hz"].to(device)
 
     opt.zero_grad()
     est, pvad_logits = model(mix, vid)
-    losses = criterion(est, tar, mix, pvad, pred_pvad_logits_25hz=pvad_logits, valid_frames_25hz=vf)
+    losses = criterion(
+        est,
+        tar,
+        mix,
+        pvad,
+        pred_pvad_logits_25hz=pvad_logits,
+        valid_frames_25hz=vf,
+        reverb_tail_collar_25hz=collar,
+    )
     losses["loss"].backward()
     grad_norm = float(
         torch.sqrt(sum(torch.sum(p.grad**2) for p in model.parameters() if p.grad is not None)).item()
@@ -287,13 +277,18 @@ def main_verify_e2e() -> None:
 
     gate = InferenceSilenceGateAndMemoryAnchor()
     clamped = gate.apply_hysteresis_clamp(est.detach(), torch.sigmoid(pvad_logits.detach()))
-    reg = batch["regime_25hz"][0].numpy()
+    vf0 = int(vf[0].item())
+    reg = batch["regime_25hz"][0, :vf0].numpy()
     metrics = evaluate_longform_avtse_episode(
         clamped[0].cpu().numpy(),
         tar[0].cpu().numpy(),
         mix[0].cpu().numpy(),
         pvad[0].cpu().numpy(),
         regime_25hz=reg,
+        valid_frames_25hz=vf0,
+        reverb_tail_collar_25hz=batch["reverb_tail_collar_25hz"][0].numpy(),
+        occlusion_type_25hz=batch["occlusion_type_25hz"][0].numpy(),
+        occlusion_elapsed_sec_25hz=batch["occlusion_elapsed_sec_25hz"][0].numpy(),
     )
     regime_dist = {
         "QQ": round(float(np.mean(reg == 0)), 3),
@@ -318,6 +313,240 @@ def main_verify_e2e() -> None:
         "sample0_eval_metrics": metrics,
     }
     print(json.dumps(report, indent=2, ensure_ascii=False))
+
+
+def main_curate_fleet() -> None:
+    """Multi-GPU spawn-isolated volume curation fleet."""
+    from avtse_curator.pipeline.fleet_runner import resolve_volume_list, run_fleet_avspeech_volumes
+
+    ap = argparse.ArgumentParser(description="Run multi-GPU spawn-isolated AVSpeech curation fleet")
+    ap.add_argument("--config", default=None)
+    ap.add_argument("--split", default=None, choices=["train", "test"])
+    ap.add_argument("--volumes", nargs="*", default=[])
+    ap.add_argument("--max-volumes", type=int, default=None)
+    ap.add_argument("--max-clips-per-volume", type=int, default=None)
+    ap.add_argument("--gpu-ids", default="0,1")
+    ap.add_argument("--workers-per-gpu", type=int, default=2)
+    ap.add_argument("--cpu-threads", type=int, default=4)
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--save-assets", action="store_true")
+    ap.add_argument("--resume", action="store_true")
+    args = ap.parse_args()
+
+    vols = resolve_volume_list(args.config, split=args.split, explicit=args.volumes)
+    if args.max_volumes is not None:
+        vols = vols[: args.max_volumes]
+    gpus = [int(x.strip()) for x in args.gpu_ids.split(",") if x.strip()]
+    summary = run_fleet_avspeech_volumes(
+        config_path=args.config,
+        volumes=vols,
+        out_dir=args.out_dir,
+        gpu_ids=gpus,
+        workers_per_gpu=args.workers_per_gpu,
+        max_clips_per_volume=args.max_clips_per_volume,
+        save_assets=args.save_assets,
+        resume=args.resume,
+        cpu_threads_per_worker=args.cpu_threads,
+    )
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+
+
+def main_inspect_html() -> None:
+    """Generate a zero-CDN interactive offline HTML inspection & A/B listening report."""
+    from avtse_curator.viz.html_inspector import build_curation_inspection_html, build_mixing_inspection_html
+
+    ap = argparse.ArgumentParser(description="Build interactive offline HTML inspection & A/B listening report")
+    ap.add_argument("--mode", choices=["curation", "mixing"], required=True)
+    ap.add_argument("--config", default=None)
+    ap.add_argument("--parquet", default=None)
+    ap.add_argument("--assets-dir", default=None)
+    ap.add_argument("--out-html", required=True)
+    ap.add_argument("--samples", type=int, default=12)
+    ap.add_argument("--episode-sec", type=float, default=18.0)
+    ap.add_argument("--seed", type=int, default=2026)
+    args = ap.parse_args()
+
+    cfg = load_config(args.config)
+    if args.mode == "curation":
+        if not args.parquet:
+            raise SystemExit("--parquet is required for --mode curation")
+        out_p = build_curation_inspection_html(
+            parquet_path=args.parquet,
+            assets_dir=args.assets_dir,
+            out_html=args.out_html,
+            max_samples=args.samples,
+        )
+    else:
+        out_p = build_mixing_inspection_html(
+            assets_dir=args.assets_dir,
+            mix_cfg=cfg.get("dynamic_mixing", {}),
+            out_html=args.out_html,
+            num_episodes=args.samples,
+            episode_sec=args.episode_sec,
+            seed=args.seed,
+        )
+    print(json.dumps({"mode": args.mode, "out_html": str(out_p)}, indent=2, ensure_ascii=False))
+
+
+def main_build_benchmark() -> None:
+    """Build deterministic Track A frozen 6-bucket long-form AV-TSE benchmark."""
+    from avtse_curator.benchmark.frozen_builder import BENCHMARK_BUCKETS, build_frozen_longform_benchmark
+    from avtse_curator.dataset.noise_bank import ThreeLayerNoiseBank
+    from avtse_curator.dataset.rir_bank import HybridRIRBank
+
+    ap = argparse.ArgumentParser(description="Build frozen bit-reproducible Track A AV-TSE benchmark")
+    ap.add_argument("--assets-dir", required=True, help="Curated test-split .npz/.target.wav directory")
+    ap.add_argument("--out-dir", required=True, help="Benchmark output directory")
+    ap.add_argument("--rir-root", default=None, help="Optional real measured RIR root (uses test split)")
+    ap.add_argument("--ambient-noise-dir", default=None)
+    ap.add_argument("--burst-noise-dir", default=None)
+    ap.add_argument("--music-dir", default=None)
+    ap.add_argument("--scale", type=float, default=1.0, help="Scale default 600-episode bucket counts (e.g. 0.1 = 60)")
+    ap.add_argument("--duration-sec", type=float, default=None, help="Optional uniform episode duration override")
+    ap.add_argument("--seed", type=int, default=202601)
+    ap.add_argument("--name", default="avtse_bench_v1")
+    args = ap.parse_args()
+
+    pool, sil_map = load_curated_asset_pool(args.assets_dir)
+    if len({c.speaker_group_id for c in pool}) < 2:
+        raise SystemExit(f"Need >= 2 distinct speakers in {args.assets_dir} to build benchmark")
+
+    rir_b = HybridRIRBank(args.rir_root, split="test") if args.rir_root else None
+    noise_b = None
+    if args.ambient_noise_dir or args.burst_noise_dir or args.music_dir:
+        noise_b = ThreeLayerNoiseBank(
+            ambient_dirs=[args.ambient_noise_dir] if args.ambient_noise_dir else (),
+            burst_dirs=[args.burst_noise_dir] if args.burst_noise_dir else (),
+            music_dirs=[args.music_dir] if args.music_dir else (),
+            split="test",
+        )
+    counts = {k: max(1, int(round(v["default_count"] * float(args.scale)))) for k, v in BENCHMARK_BUCKETS.items()}
+    card = build_frozen_longform_benchmark(
+        pool,
+        out_dir=args.out_dir,
+        silent_face_by_speaker=sil_map,
+        rir_bank=rir_b,
+        noise_bank=noise_b,
+        bucket_counts=counts,
+        duration_override_s=args.duration_sec,
+        seed=args.seed,
+        benchmark_name=args.name,
+    )
+    print(json.dumps(card, indent=2, ensure_ascii=False))
+
+
+def main_eval_benchmark() -> None:
+    """Evaluate predictions (or raw mixture passthrough baseline) on a frozen Track A benchmark."""
+    from avtse_curator.benchmark.evaluator import evaluate_benchmark_directory
+
+    ap = argparse.ArgumentParser(description="Evaluate model predictions on Track A frozen AV-TSE benchmark")
+    ap.add_argument("--benchmark-dir", required=True)
+    ap.add_argument("--predictions-dir", default=None, help="Directory of <episode_id>.wav (omitted = mixture baseline)")
+    ap.add_argument("--out-json", default=None)
+    args = ap.parse_args()
+
+    rep = evaluate_benchmark_directory(
+        args.benchmark_dir, predictions_dir=args.predictions_dir, out_json=args.out_json
+    )
+    print(json.dumps({"total_episodes": rep["total_episodes"], "overall": rep["overall"], "by_bucket": rep["by_bucket"]}, indent=2, ensure_ascii=False))
+
+
+def main_omni_audit() -> None:
+    """Audit BORDERLINE_REVIEW or test-set clips with local (WeMM-Video / Qwen3-Omni) or cloud Omni LLMs."""
+    import pyarrow.parquet as pq
+    import soundfile as sf
+
+    from avtse_curator.omni import (
+        OmniBorderlineJudge,
+        OmniDualBlindBenchmarkAuditor,
+        OmniModelEndpoint,
+        OpenAICompatibleOmniClient,
+    )
+
+    ap = argparse.ArgumentParser(description="Run 2026 Omni LLM borderline judge or dual-blind benchmark audit")
+    ap.add_argument("--parquet", required=True, help="Curated parquet file")
+    ap.add_argument("--assets-dir", required=True, help="Curated assets dir containing .npz & .target.wav")
+    ap.add_argument("--tiers", nargs="+", default=["BORDERLINE_REVIEW"], help="Filter tiers to audit")
+    ap.add_argument("--max-clips", type=int, default=50)
+    ap.add_argument("--primary-url", required=True, help="OpenAI-compatible base URL (local vLLM or cloud)")
+    ap.add_argument("--primary-model", required=True, help="e.g. tencent/WeMM-Video-9B or qwen3.8-omni-flash")
+    ap.add_argument("--primary-key-env", default="AVTSE_OMNI_API_KEY")
+    ap.add_argument("--secondary-url", default=None, help="Optional 2nd Omni base URL for dual-blind voting")
+    ap.add_argument("--secondary-model", default=None)
+    ap.add_argument("--secondary-key-env", default="AVTSE_OMNI_SECONDARY_API_KEY")
+    ap.add_argument("--out-json", required=True)
+    args = ap.parse_args()
+
+    if bool(args.secondary_url) != bool(args.secondary_model):
+        raise SystemExit("Both --secondary-url and --secondary-model must be provided together for dual-blind mode")
+
+    rows = pq.read_table(args.parquet).to_pylist()
+    allowed_tiers = set(args.tiers)
+    picked = [r for r in rows if r.get("clean_tier") in allowed_tiers][: int(args.max_clips)]
+    assets_p = Path(args.assets_dir)
+
+    items = []
+    for r in picked:
+        an = r.get("asset_pack")
+        face, wav = None, None
+        if an:
+            ap_npz = assets_p / str(an)
+            if ap_npz.is_file():
+                with np.load(str(ap_npz)) as d:
+                    if "face_rgb" in d:
+                        face = d["face_rgb"]
+                base_stem = (
+                    ap_npz.name[: -len(".borderline.npz")]
+                    if ap_npz.name.endswith(".borderline.npz")
+                    else ap_npz.stem
+                )
+                for suffix in (".borderline.wav", ".target.wav"):
+                    wp = ap_npz.with_name(base_stem + suffix)
+                    if wp.is_file():
+                        wav, _ = sf.read(str(wp), dtype="float32")
+                        break
+        if face is None and wav is None:
+            continue
+        items.append(
+            {
+                "clip_key": r["clip_key"],
+                "frames_rgb": face,
+                "audio_16k": wav,
+                "duration_s": float(r.get("clean_span_sec") or r.get("duration_s") or 0.0),
+                "preliminary_flags": json.loads(r.get("reject_reasons_json") or "[]"),
+                "c50_db": r.get("brouhaha_c50_db"),
+            }
+        )
+
+    j1 = OmniBorderlineJudge(
+        OpenAICompatibleOmniClient(
+            OmniModelEndpoint("primary", args.primary_url, args.primary_model, api_key_env=args.primary_key_env)
+        )
+    )
+    if args.secondary_url and args.secondary_model:
+        j2 = OmniBorderlineJudge(
+            OpenAICompatibleOmniClient(
+                OmniModelEndpoint("secondary", args.secondary_url, args.secondary_model, api_key_env=args.secondary_key_env)
+            )
+        )
+        rep = OmniDualBlindBenchmarkAuditor(j1, j2).audit_batch(items, out_json=args.out_json)
+    else:
+        verdicts = [
+            j1.judge_clip(
+                clip_key=it["clip_key"],
+                frames_rgb=it["frames_rgb"],
+                audio_16k=it["audio_16k"],
+                duration_s=it["duration_s"],
+                preliminary_flags=it["preliminary_flags"],
+                c50_db=it["c50_db"],
+            ).to_dict()
+            for it in items
+        ]
+        rep = {"model": args.primary_model, "total_audited": len(verdicts), "verdicts": verdicts}
+        out_p = Path(args.out_json)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(json.dumps({k: v for k, v in rep.items() if k not in ("verdicts", "consensus_admit", "consensus_reject", "human_review_queue")}, indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

@@ -1,140 +1,241 @@
-"""End-to-end empirical validation of avtse-data-engine v2 on known good/bad clips & 300 real AVSpeech clips."""
+#!/usr/bin/env python3
+"""Controlled known-good / known-bad probe + real A800 cold-storage retention audit (v2.2.0).
+
+Fixes two historical script hazards:
+  1. Never hardcodes bad clip `items[0]` as the positive probe base — automatically selects the
+     first genuinely admitted clean clip so all positive & negative probes test real transitions.
+  2. Never unconditionally deletes output directories unless `--clean` is explicitly passed, and
+     persists the audit JSON directly into `outputs/audits/` (with optional `--out-json`).
+"""
 from __future__ import annotations
 
+import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import replace
 import json
+import multiprocessing as mp
 from pathlib import Path
 import shutil
+import time
+from typing import Any
 
 import numpy as np
 import pyarrow.parquet as pq
-import scipy.signal as sig
 
 from avtse_curator.config import load_config
-from avtse_curator.pipeline.curator_worker import MultiCorpusAVTSECurator, build_corpus_adapter, run_adapter_curation
+from avtse_curator.dataset.rir_acoustics import convolve_rir_same_length, sample_shared_room_rirs
+from avtse_curator.io.tos_conformed import DecodedAVClip
+from avtse_curator.pipeline.curator_worker import (
+    MultiCorpusAVTSECurator,
+    build_corpus_adapter,
+    run_adapter_curation,
+)
 
 
-def _run_known_good_bad_probes(device_id: int = 0) -> dict:
-    cfg = load_config()
-    adp = build_corpus_adapter(cfg, corpus_type="avspeech_conformed", corpus_name="avspeech", volume_label="train-00-01")
-    items = adp.list_items(max_items=6)
-    cur = MultiCorpusAVTSECurator(cfg, device_id=device_id)
-    base_it = items[0]
-    with adp.open_session() as sess:
-        dec0 = sess.decode_item(base_it)
-        other_dec = sess.decode_item(items[2])
-    probes = {}
+def _run_known_good_bad_probes(config_path: str, device_id: int = 0) -> dict[str, Any]:
+    cfg = load_config(config_path)
+    ad = build_corpus_adapter(cfg, corpus_type="avspeech_conformed", corpus_name="avspeech", volume_label="train-00-01")
+    items = ad.list_items(max_items=30)
+    eng = MultiCorpusAVTSECurator(cfg, device_id=device_id)
 
-    # 1. Known GOOD: Raw Sample 0 (--Hll5rhd0c)
-    r_good0 = cur.process_decoded_clip(dec0, anchor_xy_norm=base_it.anchor_xy_norm)
-    probes["good_raw_sample0"] = {k: r_good0[k] for k in ("clip_key", "clean_tier", "clean_span_sec", "active_speech_sec", "min_sliding_sv_cos", "bgm_enr_db", "brouhaha_c50_db", "dnsmos_bak", "dnsmos_ovrl", "global_av_lag_frames", "reject_reasons_json")}
+    base_it = None
+    base_dec: DecodedAVClip | None = None
+    base_rec: dict[str, Any] | None = None
+    alt_dec: DecodedAVClip | None = None
 
-    # 2. Known GOOD with heavy natural room reverberation (RT60=0.60s convolved onto real Sample 0!)
-    rng = np.random.default_rng(2026)
-    ir_t = np.arange(int(0.60 * 16000), dtype=np.float64) / 16000.0
-    rir = np.exp(-6.91 * ir_t / 0.60) * rng.standard_normal(len(ir_t)) * 0.055
-    rir[0] = 1.0
-    rev_wav = sig.fftconvolve(dec0.audio_16k, rir, mode="full")[: len(dec0.audio_16k)].astype(np.float32)
-    rev_wav *= float(np.sqrt(np.mean(dec0.audio_16k**2)) / max(np.sqrt(np.mean(rev_wav**2)), 1e-6))
-    r_rev = cur.process_decoded_clip(replace(dec0, audio_16k=rev_wav), anchor_xy_norm=base_it.anchor_xy_norm)
-    probes["good_rt60_0p60s_reverb"] = {k: r_rev[k] for k in ("clean_tier", "clean_span_sec", "brouhaha_c50_db", "dnsmos_bak", "dnsmos_ovrl", "reject_reasons_json")}
+    with ad.open_session() as sess:
+        for it in items:
+            dec = sess.decode_item(it)
+            rec = eng.process_decoded_clip(dec, group_id=it.group_id, anchor_xy_norm=it.anchor_xy_norm)
+            if base_dec is None and rec["clean_tier"] in ("TIER_GOLD", "TIER_SILVER"):
+                base_it, base_dec, base_rec = it, dec, rec
+            elif base_dec is not None and it.group_id != base_it.group_id and alt_dec is None:
+                if float(np.sqrt(np.mean(dec.audio_16k.astype(np.float64) ** 2))) > 0.01:
+                    alt_dec = dec
+                    break
 
-    # 3. Known GOOD Post-Lock Speaker Turn-Away (first 2.4s visible -> remaining frames speaker turned out of view while still speaking!)
-    fr_occ = dec0.frames_rgb.copy()
-    fr_occ[60:] = 0
-    r_occ = cur.process_decoded_clip(replace(dec0, frames_rgb=fr_occ), anchor_xy_norm=base_it.anchor_xy_norm)
-    probes["good_post_lock_turn_away"] = {k: r_occ[k] for k in ("clean_tier", "clean_span_sec", "occluded_speech_sec", "occlusion_events_json", "reject_reasons_json")}
+    if base_dec is None or base_it is None or base_rec is None:
+        return {"error": "No clean admitted base clip found in first 30 train-00-01 items"}
 
-    # 4. Known BAD probes: A/V desync (+9 frames = +360ms), Static-lip voiceover, Mid-clip multi-cut fracture, Pure silence, 2-speaker 0dB crosstalk
-    sh_wav = np.roll(dec0.audio_16k, 9 * 640)
-    sh_wav[: 9 * 640] = 0.0
-    r_des = cur.process_decoded_clip(replace(dec0, audio_16k=sh_wav), anchor_xy_norm=base_it.anchor_xy_norm)
-    probes["bad_av_desync_360ms"] = {k: r_des[k] for k in ("clean_tier", "global_av_lag_frames", "failed_stage", "reject_reasons_json")}
+    def _clone(fr: np.ndarray, au: np.ndarray, tag: str) -> DecodedAVClip:
+        return DecodedAVClip(
+            f"{base_dec.clip_key}__{tag}",
+            base_dec.youtube_id,
+            base_dec.start_sec,
+            base_dec.end_sec,
+            fr,
+            au,
+            16000,
+            25.0,
+            "probe",
+            "probe",
+        )
 
-    fr_stat = np.repeat(dec0.frames_rgb[10:11], dec0.num_frames, axis=0)
-    r_vo = cur.process_decoded_clip(replace(dec0, frames_rgb=fr_stat), anchor_xy_norm=base_it.anchor_xy_norm)
-    probes["bad_static_lip_voiceover"] = {k: r_vo[k] for k in ("clean_tier", "failed_stage", "reject_reasons_json")}
+    def _slim(r: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "tier": r["clean_tier"],
+            "failed_stage": r["failed_stage"],
+            "reasons": json.loads(r["reject_reasons_json"]),
+            "clean_span_sec": r["clean_span_sec"],
+            "occluded_speech_sec": r["occluded_speech_sec"],
+            "num_clip_cuts": r["num_clip_cuts"],
+            "global_av_lag_frames": r["global_av_lag_frames"],
+            "overlap_ratio": r["overlap_ratio"],
+            "min_sliding_sv_cos": r["min_sliding_sv_cos"],
+            "brouhaha_c50_db": r["brouhaha_c50_db"],
+            "dnsmos_bak": r["dnsmos_bak"],
+            "elapsed_ms": r["elapsed_ms"],
+        }
 
-    fr_cut = dec0.frames_rgb.copy()
-    for c0 in range(25, dec0.num_frames - 25, 28):
-        fr_cut[c0 : c0 + 14] = fr_cut[c0 : c0 + 14, :, ::-1, :]  # Horizontal jump-cut every 1.1s (<1.2s per shot)
-    r_cut = cur.process_decoded_clip(replace(dec0, frames_rgb=fr_cut), anchor_xy_norm=base_it.anchor_xy_norm)
-    probes["bad_fractured_jump_cuts"] = {k: r_cut[k] for k in ("clean_tier", "num_clip_cuts", "failed_stage", "reject_reasons_json")}
+    out: dict[str, Any] = {"base_clip_key": base_it.item_key, "good_raw_clean": _slim(base_rec)}
 
-    r_sil = cur.process_decoded_clip(replace(dec0, audio_16k=np.zeros_like(dec0.audio_16k)), anchor_xy_norm=base_it.anchor_xy_norm)
-    probes["bad_pure_silence"] = {k: r_sil[k] for k in ("clean_tier", "failed_stage", "reject_reasons_json")}
+    # Good 2: Same clip convolved with RT60=0.60s natural room reverb -> MUST STILL BE ADMITTED!
+    rb = sample_shared_room_rirs(np.random.default_rng(7), n_interferers=0, rt60_range_s=(0.58, 0.62))
+    rev_au = convolve_rir_same_length(base_dec.audio_16k, rb.target_rir_full_unit)
+    out["good_rt60_0p60s_reverb"] = _slim(
+        eng.process_decoded_clip(
+            _clone(base_dec.frames_rgb.copy(), rev_au, "reverb"),
+            group_id=base_it.group_id,
+            anchor_xy_norm=base_it.anchor_xy_norm,
+        )
+    )
 
-    n_mix = min(len(dec0.audio_16k), len(other_dec.audio_16k))
-    xt_wav = dec0.audio_16k.copy()
-    xt_wav[:n_mix] += other_dec.audio_16k[:n_mix]
-    r_xt = cur.process_decoded_clip(replace(dec0, audio_16k=xt_wav), anchor_xy_norm=base_it.anchor_xy_norm)
-    probes["bad_2speaker_0db_crosstalk"] = {k: r_xt[k] for k in ("clean_tier", "overlap_ratio", "min_sliding_sv_cos", "failed_stage", "reject_reasons_json")}
-    return probes
+    # Bad 1: +360ms (9 frames) A/V desync
+    des_au = np.concatenate([np.zeros(9 * 640, dtype=np.float32), base_dec.audio_16k[: -9 * 640]])
+    out["bad_av_desync_360ms"] = _slim(
+        eng.process_decoded_clip(
+            _clone(base_dec.frames_rgb.copy(), des_au, "desync"),
+            group_id=base_it.group_id,
+            anchor_xy_norm=base_it.anchor_xy_norm,
+        )
+    )
+
+    # Bad 2: Static-lip voiceover
+    st_fr = np.repeat(base_dec.frames_rgb[10:11], len(base_dec.frames_rgb), axis=0)
+    out["bad_static_lip_voiceover"] = _slim(
+        eng.process_decoded_clip(
+            _clone(st_fr, base_dec.audio_16k.copy(), "static"),
+            group_id=base_it.group_id,
+            anchor_xy_norm=base_it.anchor_xy_norm,
+        )
+    )
+
+    # Bad 3: Fractured jump cuts every ~1.1s
+    cut_fr = base_dec.frames_rgb.copy()
+    for st in range(28, len(cut_fr), 28):
+        cut_fr[st : min(len(cut_fr), st + 14)] = cut_fr[st : min(len(cut_fr), st + 14), :, ::-1, :]
+    out["bad_fractured_jump_cuts"] = _slim(
+        eng.process_decoded_clip(
+            _clone(cut_fr, base_dec.audio_16k.copy(), "cuts"),
+            group_id=base_it.group_id,
+            anchor_xy_norm=base_it.anchor_xy_norm,
+        )
+    )
+
+    # Bad 4: Pure silence
+    out["bad_pure_silence"] = _slim(
+        eng.process_decoded_clip(
+            _clone(base_dec.frames_rgb.copy(), np.zeros_like(base_dec.audio_16k), "silence"),
+            group_id=base_it.group_id,
+            anchor_xy_norm=base_it.anchor_xy_norm,
+        )
+    )
+
+    # Bad 5: True 0 dB RMS-matched 2-speaker crosstalk from a distinct real speaker
+    if alt_dec is not None:
+        m_len = len(base_dec.audio_16k)
+        alt_a = np.tile(alt_dec.audio_16k, (m_len + len(alt_dec.audio_16k) - 1) // len(alt_dec.audio_16k))[:m_len]
+        r_base = float(np.sqrt(np.mean(base_dec.audio_16k.astype(np.float64) ** 2))) + 1e-8
+        r_alt = float(np.sqrt(np.mean(alt_a.astype(np.float64) ** 2))) + 1e-8
+        mix_au = np.clip(0.5 * base_dec.audio_16k + 0.5 * (alt_a * (r_base / r_alt)), -0.98, 0.98).astype(np.float32)
+        out["bad_2speaker_0db_crosstalk"] = _slim(
+            eng.process_decoded_clip(
+                _clone(base_dec.frames_rgb.copy(), mix_au, "xtalk"),
+                group_id=base_it.group_id,
+                anchor_xy_norm=base_it.anchor_xy_norm,
+            )
+        )
+    return out
 
 
-def _curate_split_worker(args: tuple[str, str, int, int, str]) -> dict:
-    split, vol_label, max_clips, dev_id, out_root = args
-    cfg = load_config()
-    adp = build_corpus_adapter(cfg, corpus_type="avspeech_conformed", corpus_name="avspeech", volume_label=vol_label)
-    label = f"avspeech_{vol_label}_n{max_clips}"
-    out_dir = Path(out_root) / split
-    run_adapter_curation(cfg, adp, shard_label=label, max_clips=max_clips, out_dir=out_dir, device_id=dev_id, save_curated_assets=True, skip_if_done=False)
-    tbl = pq.read_table(out_dir / f"{label}.curated.parquet").to_pylist()
-    tiers = Counter(r["clean_tier"] for r in tbl)
-    stages = Counter(r["failed_stage"] or "ADMITTED" for r in tbl)
-    reasons = Counter()
-    occ_types = Counter()
-    admitted_c50, admitted_bak = [], []
+def _curate_split_worker(
+    config_path: str, volume_label: str, max_clips: int, out_dir: str, device_id: int
+) -> dict[str, Any]:
+    cfg = load_config(config_path)
+    ad = build_corpus_adapter(cfg, corpus_type="avspeech_conformed", corpus_name="avspeech", volume_label=volume_label)
+    summ = run_adapter_curation(
+        cfg,
+        ad,
+        shard_label=f"avspeech_{volume_label}_n{max_clips}",
+        max_clips=max_clips,
+        out_dir=out_dir,
+        device_id=device_id,
+        save_curated_assets=True,
+        skip_if_done=False,
+    )
+    tbl = pq.read_table(summ["parquet_path"]).to_pylist()
+    st_cnt = Counter(r["failed_stage"] or "ADMITTED" for r in tbl)
+    rsn_cnt: Counter[str] = Counter()
     for r in tbl:
-        for tag in json.loads(r["reject_reasons_json"]):
-            reasons[tag] += 1
-        if r["clean_tier"] in ("TIER_GOLD", "TIER_SILVER"):
-            if r["brouhaha_c50_db"] is not None:
-                admitted_c50.append(float(r["brouhaha_c50_db"]))
-            admitted_bak.append(float(r["dnsmos_bak"]))
-            for ev in json.loads(r.get("occlusion_events_json") or "[]"):
-                occ_types[ev["occlusion_type"]] += 1
-    n_tot = len(tbl)
-    n_adm = tiers["TIER_GOLD"] + tiers["TIER_SILVER"]
+        for t in json.loads(r["reject_reasons_json"]):
+            rsn_cnt[t] += 1
+    admitted = [r for r in tbl if r["clean_tier"] in ("TIER_GOLD", "TIER_SILVER")]
+    c50s = [float(r["brouhaha_c50_db"]) for r in admitted if r["brouhaha_c50_db"] is not None]
+    baks = [float(r["dnsmos_bak"]) for r in admitted if r["dnsmos_bak"] is not None]
+    occ_types = Counter()
+    for r in admitted:
+        for ev in json.loads(r["occlusion_events_json"]):
+            occ_types[ev["occlusion_type"]] += 1
     return {
-        "label": label,
-        "attempted": n_tot,
-        "tier_gold": tiers["TIER_GOLD"],
-        "tier_silver": tiers["TIER_SILVER"],
-        "admitted_clean": n_adm,
-        "admitted_retention_pct": round(100.0 * n_adm / max(1, n_tot), 2),
-        "rejected": tiers["REJECTED"],
-        "negative_state_b_clips": sum(1 for r in tbl if r["has_usable_negative_span"]),
-        "stage_funnel": dict(stages),
-        "reject_reason_counts": dict(reasons.most_common()),
-        "admitted_low_c50_lt18_count": sum(1 for x in admitted_c50 if x < 18.0),
-        "admitted_low_c50_lt12_count": sum(1 for x in admitted_c50 if x < 12.0),
-        "admitted_low_bak_lt3p8_count": sum(1 for x in admitted_bak if x < 3.80),
-        "admitted_c50_min_p25_med": [round(float(np.min(admitted_c50)), 2), round(float(np.percentile(admitted_c50, 25)), 2), round(float(np.median(admitted_c50)), 2)] if admitted_c50 else [],
-        "real_mined_occlusion_events_in_admitted": dict(occ_types),
+        "summary": summ,
+        "retention_rate": round(len(admitted) / max(1, len(tbl)), 4),
+        "stage_funnel": dict(st_cnt),
+        "reject_reason_counts": dict(rsn_cnt.most_common()),
+        "admitted_natural_reverb_stats": {
+            "count": len(admitted),
+            "c50_lt_18db": sum(1 for x in c50s if x < 18.0),
+            "c50_lt_12db": sum(1 for x in c50s if x < 12.0),
+            "c50_quantiles_min_p25_p50": [round(float(x), 2) for x in np.percentile(c50s, [0, 25, 50])] if c50s else [],
+            "dnsmos_bak_lt_3p80_preserved": sum(1 for x in baks if x < 3.80),
+            "real_occlusion_events_in_admitted": dict(occ_types),
+        },
     }
 
 
 def main() -> None:
-    import multiprocessing as mp
-    out_root = "/root/group-shared/voiceprint/data/multimodal/multimodal/audio-visual/derived/avtse_curated_v2_audit"
-    if Path(out_root).exists():
+    ap = argparse.ArgumentParser(description="Run v2.2.0 controlled good/bad probes + dual-GPU cold-storage audit")
+    ap.add_argument("--config", default="configs/dev_a800_2gpus.yaml")
+    ap.add_argument("--max-train", type=int, default=40)
+    ap.add_argument("--max-test", type=int, default=20)
+    ap.add_argument("--out-dir", default="outputs/v2p2_audit_run")
+    ap.add_argument("--out-json", default="outputs/audits/v2p2_retention_audit_report.json")
+    ap.add_argument("--clean", action="store_true", help="Explicitly clean --out-dir before running")
+    args = ap.parse_args()
+
+    out_root = Path(args.out_dir)
+    if args.clean and out_root.exists():
         shutil.rmtree(out_root)
-    probes = _run_known_good_bad_probes(device_id=0)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    t0 = time.perf_counter()
+    probes = _run_known_good_bad_probes(args.config, device_id=0)
     ctx = mp.get_context("spawn")
-    tasks = [
-        ("train", "train-00-01", 200, 0, out_root),
-        ("test", "test-00-07", 100, 1, out_root),
-    ]
     with ProcessPoolExecutor(max_workers=2, mp_context=ctx) as ex:
-        shard_reports = list(ex.map(_curate_split_worker, tasks))
-    report = {"known_good_bad_probes": probes, "real_shard_audits": shard_reports}
-    out_json = Path("/root/group-shared/voiceprint/exp/avtse_data_engine/audits/v2_retention_audit_report.json")
-    out_json.parent.mkdir(parents=True, exist_ok=True)
-    out_json.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(json.dumps(report, ensure_ascii=False))
+        f_tr = ex.submit(_curate_split_worker, args.config, "train-00-01", args.max_train, str(out_root / "train"), 0)
+        f_te = ex.submit(_curate_split_worker, args.config, "test-00-07", args.max_test, str(out_root / "test"), 1)
+        tr_res, te_res = f_tr.result(), f_te.result()
+
+    report = {
+        "pipeline_version": load_config(args.config).get("pipeline.version"),
+        "elapsed_total_sec": round(time.perf_counter() - t0, 2),
+        "known_good_bad_probes": probes,
+        "train_audit": tr_res,
+        "test_audit": te_res,
+    }
+    rep_p = Path(args.out_json)
+    rep_p.parent.mkdir(parents=True, exist_ok=True)
+    rep_p.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

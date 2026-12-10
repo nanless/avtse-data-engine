@@ -8,6 +8,7 @@ contaminating `CleanSpeechClipItem` training pools).
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import subprocess
@@ -20,8 +21,15 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import soundfile as sf
 
+from avtse_curator.audio.dsp import (
+    apply_20hz_highpass,
+    compute_active_rms_dbfs,
+    compute_clipping_ratio,
+    estimate_effective_bandwidth_hz,
+)
 from avtse_curator.audio.onnx_models import (
     BrouhahaAcousticsONNX,
+    DNSMOSScores,
     DNSMOSP835Scorer,
     Nemotron3Diarizer25Hz,
     ReDimNet2PlusSV,
@@ -34,6 +42,7 @@ from avtse_curator.io.corpus_adapters import (
     JSONLManifestCorpusAdapter,
     LongFormDialogCorpusAdapter,
 )
+from avtse_curator.io.dialog_corpora import CANDORZipDialogAdapter, RoomReaderDialogAdapter
 from avtse_curator.io.tos_conformed import DecodedAVClip
 from avtse_curator.pipeline.quality_gates import compute_visual_span_gate_metrics, evaluate_five_stage_clean_gates
 from avtse_curator.pipeline.state_machine import (
@@ -51,31 +60,164 @@ from avtse_curator.visual.cropper import extract_stabilized_visual_track, occlus
 from avtse_curator.visual.face_tracker import MultiFaceDetector, track_target_and_competitors
 
 
+CURATED_PARQUET_SCHEMA = pa.schema(
+    [
+        ("corpus", pa.string()),
+        ("clip_key", pa.string()),
+        ("group_id", pa.string()),
+        ("start_sec", pa.float64()),
+        ("end_sec", pa.float64()),
+        ("duration_s", pa.float64()),
+        ("num_frames_25hz", pa.int64()),
+        ("clean_span_start_frame", pa.int64()),
+        ("clean_span_end_frame", pa.int64()),
+        ("clean_span_sec", pa.float64()),
+        ("active_speech_sec", pa.float64()),
+        ("occluded_speech_sec", pa.float64()),
+        ("num_merged_phrases", pa.int64()),
+        ("num_clip_cuts", pa.int64()),
+        ("global_av_lag_frames", pa.int64()),
+        ("failed_stage", pa.string()),
+        ("occlusion_events_json", pa.string()),
+        ("anchor_found", pa.bool_()),
+        ("anchor_norm_dist", pa.float64()),
+        ("face_detector_backend", pa.string()),
+        ("valid_face_ratio", pa.float64()),
+        ("max_competitor_faces", pa.int64()),
+        ("platinum_enrolled", pa.bool_()),
+        ("clean_tier", pa.string()),
+        ("used_phase_mask_purifier", pa.bool_()),
+        ("reject_reasons_json", pa.string()),
+        ("has_usable_negative_span", pa.bool_()),
+        ("has_hard_lip_motion_negative", pa.bool_()),
+        ("state_a_clean_sec", pa.float64()),
+        ("state_b_negative_sec", pa.float64()),
+        ("state_ratios_json", pa.string()),
+        ("spans_json", pa.string()),
+        ("eff_bandwidth_hz", pa.float64()),
+        ("clipping_ratio", pa.float64()),
+        ("bgm_enr_db", pa.float64()),
+        ("overlap_ratio", pa.float64()),
+        ("min_sliding_sv_cos", pa.float64()),
+        ("purified_raw_sv_cos", pa.float64()),
+        ("brouhaha_snr_db", pa.float64()),
+        ("brouhaha_c50_db", pa.float64()),
+        ("dnsmos_sig", pa.float64()),
+        ("dnsmos_bak", pa.float64()),
+        ("dnsmos_ovrl", pa.float64()),
+        ("dnsmos_p808", pa.float64()),
+        ("mp4_sha256", pa.string()),
+        ("wav_sha256", pa.string()),
+        ("asset_pack", pa.string()),
+        ("elapsed_ms", pa.float64()),
+    ]
+)
+
+
+def _sha256_file_streaming(path: Path, chunk_bytes: int = 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            blk = f.read(chunk_bytes)
+            if not blk:
+                break
+            h.update(blk)
+    return h.hexdigest()
+
+
+def _atomic_write_wav(dst: Path, audio: np.ndarray, sr: int = 16000, subtype: str = "PCM_16") -> None:
+    tmp = dst.with_name(f".{dst.name}.tmp")
+    sf.write(str(tmp), audio, int(sr), subtype=subtype, format="WAV")
+    tmp.replace(dst)
+
+
+def _atomic_write_npz(dst: Path, **arrays: Any) -> None:
+    tmp = dst.with_name(f".{dst.name}.tmp")
+    with tmp.open("wb") as fp:
+        np.savez_compressed(fp, **arrays)
+    tmp.replace(dst)
+
+
+def _extract_contiguous_state_b_spans(
+    frame_states: np.ndarray,
+    face_rgb: np.ndarray,
+    *,
+    min_frames: int = 8,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return `(best_static_rgb, best_hard_motion_rgb, best_any_rgb, best_any_states)` without jump-cut splicing."""
+    H, W = face_rgb.shape[1:3] if face_rgb.ndim == 4 else (112, 112)
+    empty = np.zeros((0, H, W, 3), dtype=np.uint8)
+    empty_st = np.zeros(0, dtype=np.int32)
+    st = np.asarray(frame_states, dtype=np.int32).reshape(-1)
+    T = min(len(st), len(face_rgb))
+
+    def _longest_run(mask: np.ndarray) -> tuple[int, int]:
+        bs, be, i = 0, 0, 0
+        while i < T:
+            if mask[i]:
+                j = i + 1
+                while j < T and mask[j]:
+                    j += 1
+                if (j - i) > (be - bs):
+                    bs, be = i, j
+                i = j
+            else:
+                i += 1
+        return bs, be
+
+    m_static = np.isin(st[:T], [STATE_B_STATIC, STATE_B_HARD_STILL])
+    m_motion = st[:T] == STATE_B_HARD_MOTION
+    m_any = m_static | m_motion
+
+    s0, s1 = _longest_run(m_static)
+    m0, m1 = _longest_run(m_motion)
+    a0, a1 = _longest_run(m_any)
+
+    static_rgb = face_rgb[s0:s1] if (s1 - s0) >= min_frames else empty
+    motion_rgb = face_rgb[m0:m1] if (m1 - m0) >= min_frames else empty
+    if (a1 - a0) >= min_frames:
+        best_any, best_any_st = face_rgb[a0:a1], st[a0:a1]
+    elif int(np.sum(m_any)) >= min_frames:
+        best_any, best_any_st = face_rgb[:T][m_any], st[:T][m_any]
+    else:
+        best_any, best_any_st = empty, empty_st
+    return static_rgb, motion_rgb, best_any, best_any_st
+
+
 class MultiCorpusAVTSECurator:
     """Dataset-agnostic GPU curation engine holding ONNX sessions & visual trackers."""
 
     def __init__(self, cfg: CuratorConfig, *, device_id: int = 0) -> None:
         self.cfg = cfg
         self.device_id = int(device_id)
+        ort_mem_gb = float(cfg.get("hardware.ort_gpu_mem_limit_gb", 4.0))
+        allow_det_fallback = bool(cfg.get("visual.allow_detector_fallback", False))
 
         self.face_detector = MultiFaceDetector(
             cfg.model_path("insightface_root"),
             device_id=self.device_id,
-            allow_fallback=True,
+            allow_fallback=allow_det_fallback,
         )
         self.diarizer = Nemotron3Diarizer25Hz(
-            cfg.model_path("nemotron3_diar_onnx"), device_id=self.device_id
+            cfg.model_path("nemotron3_diar_onnx"),
+            device_id=self.device_id,
+            gpu_mem_limit_gb=min(ort_mem_gb, 4.0),
         )
         self.sv_model = ReDimNet2PlusSV(
-            cfg.model_path("redimnet2_plus_onnx"), device_id=self.device_id
+            cfg.model_path("redimnet2_plus_onnx"),
+            device_id=self.device_id,
+            gpu_mem_limit_gb=min(ort_mem_gb, 4.0),
         )
         self.brouhaha = BrouhahaAcousticsONNX(
-            cfg.model_path("brouhaha_onnx"), device_id=self.device_id
+            cfg.model_path("brouhaha_onnx"),
+            device_id=self.device_id,
+            gpu_mem_limit_gb=min(ort_mem_gb, 2.0),
         )
         self.dnsmos = DNSMOSP835Scorer(
             cfg.model_path("dnsmos_primary_onnx"),
             cfg.model_path("dnsmos_p808_onnx"),
             device_id=self.device_id,
+            gpu_mem_limit_gb=min(ort_mem_gb, 1.5),
         )
 
     def process_decoded_clip(
@@ -92,7 +234,94 @@ class MultiCorpusAVTSECurator:
         spf = 640
         resolved_gid = group_id or clip.youtube_id
 
-        # 1. Anchor-locked multi-face tracking + Viterbi anti-swap trajectory decoding
+        # 0. Stage-0 audio fast-gate (Nemotron-3 + HPF/RMS/Clip/BW) BEFORE expensive visual tracking!
+        p_vad_25hz, p_ovl_25hz = self.diarizer.predict_25hz_vad_and_overlap(clip.audio_16k, T)
+        gates_cfg = self.cfg.get("quality_gates", {})
+        s1_cfg = gates_cfg.get("stage1_signal", {})
+        if bool(self.cfg.get("pipeline.enable_early_exit", True)):
+            wav_hpf_pre = apply_20hz_highpass(
+                clip.audio_16k, cutoff_hz=float(gates_cfg.get("hpf_cutoff_hz", 20.0)), sr=16000
+            )
+            raw_vad_pre = p_vad_25hz >= 0.45
+            raw_sec_pre = round(int(np.sum(raw_vad_pre)) / 25.0, 3)
+            act_rms_pre = compute_active_rms_dbfs(wav_hpf_pre, speech_mask_25hz=raw_vad_pre, sr=16000)
+            clip_r_pre = round(compute_clipping_ratio(wav_hpf_pre), 6)
+            eff_bw_pre = estimate_effective_bandwidth_hz(wav_hpf_pre, sr=16000)
+            min_sp_s = float(s1_cfg.get("min_active_speech_sec", 1.20))
+            min_rms_db = float(s1_cfg.get("min_active_rms_dbfs", -48.0))
+            max_clip = float(s1_cfg.get("max_clipping_ratio", 0.0020))
+            min_bw = float(s1_cfg.get("min_eff_bandwidth_hz", 6400.0))
+            pre_reasons: list[str] = []
+            if raw_sec_pre < min_sp_s or act_rms_pre < min_rms_db:
+                pre_reasons.append("silent_or_short_speech")
+            if clip_r_pre > max_clip:
+                pre_reasons.append("audio_clipping")
+            if act_rms_pre >= min_rms_db and eff_bw_pre < min_bw:
+                pre_reasons.append("narrowband_audio")
+            # Preserve genuine silent listening spans (`State-B`) when saving assets on dialogue corpora!
+            # Only short-circuit `silent_or_short_speech` if not harvesting listening faces OR audio is dead-zero.
+            is_dialog_neg_harvest = (
+                save_assets_dir is not None
+                and pre_reasons == ["silent_or_short_speech"]
+                and (corpus_name in ("candor", "roomreader") or (raw_sec_pre > 0.0 or act_rms_pre > -55.0))
+            )
+            if pre_reasons and not is_dialog_neg_harvest:
+                ovl_pre = float(
+                    np.sum(raw_vad_pre & (p_ovl_25hz >= 0.38)) / max(1, int(np.sum(raw_vad_pre)))
+                )
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                return {
+                    "corpus": corpus_name,
+                    "clip_key": clip.clip_key,
+                    "group_id": resolved_gid,
+                    "start_sec": clip.start_sec,
+                    "end_sec": clip.end_sec,
+                    "duration_s": round(clip.duration_s, 3),
+                    "num_frames_25hz": T,
+                    "clean_span_start_frame": 0,
+                    "clean_span_end_frame": 0,
+                    "clean_span_sec": 0.0,
+                    "active_speech_sec": raw_sec_pre,
+                    "occluded_speech_sec": 0.0,
+                    "num_merged_phrases": 0,
+                    "num_clip_cuts": 0,
+                    "global_av_lag_frames": 0,
+                    "failed_stage": "stage1_signal",
+                    "occlusion_events_json": "[]",
+                    "anchor_found": anchor_xy_norm is not None,
+                    "anchor_norm_dist": 1.0,
+                    "face_detector_backend": f"{self.face_detector.backend}:early_exit",
+                    "valid_face_ratio": 0.0,
+                    "max_competitor_faces": 0,
+                    "platinum_enrolled": False,
+                    "clean_tier": "REJECTED",
+                    "used_phase_mask_purifier": False,
+                    "reject_reasons_json": json.dumps(pre_reasons, ensure_ascii=False),
+                    "has_usable_negative_span": False,
+                    "has_hard_lip_motion_negative": False,
+                    "state_a_clean_sec": 0.0,
+                    "state_b_negative_sec": 0.0,
+                    "state_ratios_json": "{}",
+                    "spans_json": "[]",
+                    "eff_bandwidth_hz": eff_bw_pre,
+                    "clipping_ratio": clip_r_pre,
+                    "bgm_enr_db": -60.0,
+                    "overlap_ratio": round(ovl_pre, 4),
+                    "min_sliding_sv_cos": 0.0,
+                    "purified_raw_sv_cos": None,
+                    "brouhaha_snr_db": None,
+                    "brouhaha_c50_db": None,
+                    "dnsmos_sig": 0.0,
+                    "dnsmos_bak": 0.0,
+                    "dnsmos_ovrl": 0.0,
+                    "dnsmos_p808": 0.0,
+                    "mp4_sha256": clip.mp4_sha256,
+                    "wav_sha256": clip.wav_sha256,
+                    "asset_pack": None,
+                    "elapsed_ms": elapsed_ms,
+                }
+
+        # 1. Anchor-locked multi-face tracking + Viterbi anti-swap trajectory decoding (batched InsightFace!)
         tracked = track_target_and_competitors(
             clip.frames_rgb,
             self.face_detector,
@@ -100,6 +329,8 @@ class MultiCorpusAVTSECurator:
             anchor_max_norm_dist=float(self.cfg.get("visual.anchor_max_norm_dist", 0.28)),
             viterbi_switch_penalty=float(self.cfg.get("visual.viterbi_switch_penalty", 0.35)),
             duplicate_box_cos_thresh=float(self.cfg.get("visual.duplicate_box_cos_thresh", 0.92)),
+            detect_stride=int(self.cfg.get("visual.detect_stride", 2)),
+            rec_keyframe_stride=int(self.cfg.get("visual.rec_keyframe_stride", 5)),
         )
 
         # 2. Zero-phase Savitzky-Golay upper-face stabilization -> 112x112 full-face RGB + MAR
@@ -112,15 +343,12 @@ class MultiCorpusAVTSECurator:
             savgol_polyorder=int(self.cfg.get("visual.savgol_polyorder", 2)),
         )
 
-        # 3. Multi-context ASD + 21-lag A/V synchronizability scoring
+        # 3. Multi-context ASD + global +-15-lag A/V synchronizability scoring
         asd_sync = score_multicontext_asd_and_sync(
             clip.frames_rgb, clip.audio_16k, tracked, vis_track
         )
 
-        # 4. 10ms 8-speaker Nemotron-3 ONNX diarizer pooled to 25Hz (40ms) VAD & overlap
-        p_vad_25hz, p_ovl_25hz = self.diarizer.predict_25hz_vad_and_overlap(clip.audio_16k, T)
-
-        # 5. Two-pass platinum voiceprint self-enrollment + 25Hz sliding trajectory
+        # 4. Two-pass platinum voiceprint self-enrollment + 25Hz sliding trajectory
         fsm_cfg = self.cfg.get("arbitration_fsm", {})
         s_sv_25hz, target_vp, plat_ok, prelim_min_sv = compute_two_pass_voiceprint_trajectory(
             clip.audio_16k,
@@ -134,7 +362,7 @@ class MultiCorpusAVTSECurator:
             fsm_cfg=fsm_cfg,
         )
 
-        # 6. 25Hz Tri-Modal Joint Arbitration FSM (with Voiceprint Veto & +-120ms Guard Collar)
+        # 5. 25Hz Tri-Modal Joint Arbitration FSM (with Voiceprint Veto & +-120ms Guard Collar)
         fsm_res = run_trimodal_25hz_fsm(
             m_vis=vis_track.target_present,
             p_vad=p_vad_25hz,
@@ -149,7 +377,7 @@ class MultiCorpusAVTSECurator:
             target_voiceprint=target_vp,
         )
 
-        # 7. Cut-free multi-phrase + post-lock STATE_C_OCCLUDED boundary extraction & True-Defect Gates
+        # 6. Cut-free multi-phrase + post-lock STATE_C_OCCLUDED boundary extraction & True-Defect Gates
         seg = extract_best_cutfree_clean_segment(
             fsm_res.frame_states,
             m_vis=vis_track.target_present,
@@ -176,19 +404,28 @@ class MultiCorpusAVTSECurator:
             ef0, ef1 = 0, T
 
         br_snr, br_c50, br_ok = self.brouhaha.score_clip(eval_audio)
-        dns_scores = self.dnsmos.score_clip(eval_audio)
         v_metrics = compute_visual_span_gate_metrics(
             tracked=tracked, asd_sync=asd_sync, p_ovl_25hz=p_ovl_25hz,
             start_frame=ef0, end_frame=ef1, anchor_provided=(anchor_xy_norm is not None), seg_result=seg,
+        )
+        dnsmos_admitted_only = bool(self.cfg.get("pipeline.dnsmos_admitted_only", True))
+        dns_scores = (
+            DNSMOSScores(0.0, 0.0, 0.0, 0.0) if dnsmos_admitted_only else self.dnsmos.score_clip(eval_audio)
         )
         decision, curated_span_audio = evaluate_five_stage_clean_gates(
             eval_audio, speech_mask_25hz=eval_mask, overlap_ratio=ovl_ratio,
             min_sliding_sv_cos=seg.min_clean_sliding_sv,
             brouhaha_snr_db=br_snr if br_ok else None, brouhaha_c50_db=br_c50 if br_ok else None,
-            dnsmos=dns_scores, gates_cfg=self.cfg.get("quality_gates", {}),
+            dnsmos=dns_scores, gates_cfg=gates_cfg,
             sv_embedder=self.sv_model, visual_metrics=v_metrics,
             raw_vad_mask_25hz=act_v,
         )
+        if dnsmos_admitted_only and decision.tier != "REJECTED":
+            dns_scores = self.dnsmos.score_clip(eval_audio)
+            decision.dnsmos_sig = dns_scores.sig
+            decision.dnsmos_bak = dns_scores.bak
+            decision.dnsmos_ovrl = dns_scores.ovrl
+            decision.dnsmos_p808 = dns_scores.p808
         neg_mask = np.isin(
             fsm_res.frame_states,
             [STATE_B_STATIC, STATE_B_HARD_STILL, STATE_B_HARD_MOTION],
@@ -200,18 +437,48 @@ class MultiCorpusAVTSECurator:
         asset_rel_path: str | None = None
         if save_assets_dir is not None:
             safe_name = f"{corpus_name}__{clip.clip_key.replace('/', '__')}"
+            H_f, W_f = max(1, int(tracked.frame_height)), max(1, int(tracked.frame_width))
+            bboxes_norm = np.zeros((T, 4), dtype=np.float32)
+            kps5_norm = np.zeros((T, 5, 2), dtype=np.float32)
+            det_scores = np.zeros(T, dtype=np.float32)
+            for ti, det in enumerate(tracked.target_detections):
+                if det is not None:
+                    bboxes_norm[ti] = np.array(
+                        [
+                            det.bbox_xyxy[0] / W_f,
+                            det.bbox_xyxy[1] / H_f,
+                            det.bbox_xyxy[2] / W_f,
+                            det.bbox_xyxy[3] / H_f,
+                        ],
+                        dtype=np.float32,
+                    )
+                    kps5_norm[ti, :, 0] = det.kps5[:, 0] / W_f
+                    kps5_norm[ti, :, 1] = det.kps5[:, 1] / H_f
+                    det_scores[ti] = float(det.score)
+            sil_static_rgb, sil_motion_rgb, sil_best_rgb, sil_best_st = _extract_contiguous_state_b_spans(
+                fsm_res.frame_states, vis_track.face_rgb, min_frames=8
+            )
             if decision.tier in ("TIER_GOLD", "TIER_SILVER"):
-                # Save ONLY the 100% pure STATE_A_CLEAN span into .npz + .target.wav!
+                # Hard A/V alignment guard: positive assets MUST come from a verified cut-free span!
+                expected_n = max(0, int(clean_f1 - clean_f0))
+                if not (seg.is_valid and ef0 == clean_f0 and ef1 == clean_f1 and len(curated_span_audio) == expected_n * spf):
+                    raise RuntimeError(
+                        f"Refusing to save misaligned positive asset {safe_name}: "
+                        f"seg.is_valid={seg.is_valid}, ef=({ef0},{ef1}), clean=({clean_f0},{clean_f1}), "
+                        f"audio_len={len(curated_span_audio)} vs expected {expected_n * spf}"
+                    )
                 save_assets_dir.mkdir(parents=True, exist_ok=True)
                 npz_p = save_assets_dir / f"{safe_name}.npz"
                 wav_p = save_assets_dir / f"{safe_name}.target.wav"
-                sf.write(str(wav_p), curated_span_audio, 16000, subtype="PCM_16")
-                np.savez_compressed(
-                    str(npz_p),
+                _atomic_write_wav(wav_p, curated_span_audio, sr=16000, subtype="PCM_16")
+                _atomic_write_npz(
+                    npz_p,
                     is_clean_target=np.array(True),
                     group_id=np.array(resolved_gid),
                     face_rgb=vis_track.face_rgb[clean_f0:clean_f1],
-                    silent_face_rgb=vis_track.face_rgb[neg_mask] if has_usable_neg_span else np.zeros((0, 112, 112, 3), dtype=np.uint8),
+                    silent_face_rgb=sil_best_rgb,
+                    silent_static_face_rgb=sil_static_rgb,
+                    silent_hard_motion_face_rgb=sil_motion_rgb,
                     frame_states=fsm_res.frame_states[clean_f0:clean_f1],
                     full_frame_states=fsm_res.frame_states,
                     target_present=vis_track.target_present[clean_f0:clean_f1],
@@ -222,19 +489,51 @@ class MultiCorpusAVTSECurator:
                     brouhaha_snr_db=np.array(np.nan if decision.brouhaha_snr_db is None else decision.brouhaha_snr_db, dtype=np.float32),
                     clean_tier=np.array(decision.tier),
                     voiceprint=target_vp,
+                    face_prototype=np.asarray(tracked.target_prototype, dtype=np.float32),
+                    target_bbox_xyxy_norm=bboxes_norm[clean_f0:clean_f1],
+                    target_kps5_norm=kps5_norm[clean_f0:clean_f1],
+                    target_det_score=det_scores[clean_f0:clean_f1],
                 )
                 asset_rel_path = str(npz_p.name)
+            elif decision.tier == "BORDERLINE_REVIEW":
+                # Save isolated `.borderline.npz` + `.borderline.wav` strictly for `avtse-omni-audit`
+                # (`is_clean_target=False` prevents `load_curated_asset_pool` from loading unverified audio!)
+                save_assets_dir.mkdir(parents=True, exist_ok=True)
+                bl_npz = save_assets_dir / f"{safe_name}.borderline.npz"
+                bl_wav = save_assets_dir / f"{safe_name}.borderline.wav"
+                _atomic_write_wav(bl_wav, curated_span_audio, sr=16000, subtype="PCM_16")
+                _atomic_write_npz(
+                    bl_npz,
+                    is_clean_target=np.array(False),
+                    group_id=np.array(resolved_gid),
+                    face_rgb=vis_track.face_rgb[ef0:ef1],
+                    silent_face_rgb=sil_best_rgb,
+                    silent_static_face_rgb=sil_static_rgb,
+                    silent_hard_motion_face_rgb=sil_motion_rgb,
+                    frame_states=fsm_res.frame_states[ef0:ef1],
+                    occlusion_type_25hz=vis_track.occlusion_type_25hz[ef0:ef1],
+                    occlusion_severity_25hz=vis_track.occlusion_severity_25hz[ef0:ef1],
+                    brouhaha_c50_db=np.array(np.nan if decision.brouhaha_c50_db is None else decision.brouhaha_c50_db, dtype=np.float32),
+                    clean_tier=np.array(decision.tier),
+                    voiceprint=target_vp,
+                    face_prototype=np.asarray(tracked.target_prototype, dtype=np.float32),
+                )
+                asset_rel_path = str(bl_npz.name)
             elif has_usable_neg_span:
                 # Save negative-only State-B face clip WITHOUT .target.wav so rejected audio never leaks!
                 save_assets_dir.mkdir(parents=True, exist_ok=True)
                 neg_p = save_assets_dir / f"{safe_name}.neg.npz"
-                np.savez_compressed(
-                    str(neg_p),
+                use_best = len(sil_best_rgb) >= 8
+                _atomic_write_npz(
+                    neg_p,
                     is_clean_target=np.array(False),
                     group_id=np.array(resolved_gid),
-                    silent_face_rgb=vis_track.face_rgb[neg_mask],
-                    frame_states=fsm_res.frame_states[neg_mask],
+                    silent_face_rgb=sil_best_rgb if use_best else vis_track.face_rgb[neg_mask],
+                    silent_static_face_rgb=sil_static_rgb,
+                    silent_hard_motion_face_rgb=sil_motion_rgb,
+                    frame_states=sil_best_st if use_best else fsm_res.frame_states[neg_mask],
                     voiceprint=target_vp,
+                    face_prototype=np.asarray(tracked.target_prototype, dtype=np.float32),
                 )
                 asset_rel_path = str(neg_p.name)
 
@@ -338,14 +637,38 @@ def run_adapter_curation(
     done_path = out_p / f"{shard_label}.done.json"
     parquet_path = out_p / f"{shard_label}.curated.parquet"
 
-    cur_version = str(cfg.get("pipeline.version", "2.1.0"))
+    cur_version = str(cfg.get("pipeline.version", "2.2.0"))
+    cfg_fingerprint = hashlib.sha256(
+        json.dumps(
+            {
+                "enable_early_exit": cfg.get("pipeline.enable_early_exit", True),
+                "dnsmos_admitted_only": cfg.get("pipeline.dnsmos_admitted_only", True),
+                "quality_gates": cfg.get("quality_gates", {}),
+                "arbitration_fsm": cfg.get("arbitration_fsm", {}),
+                "visual": cfg.get("visual", {}),
+            },
+            sort_keys=True,
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()[:16]
     if skip_if_done and done_path.is_file() and parquet_path.is_file():
-        prev = json.loads(done_path.read_text(encoding="utf-8"))
-        if (
-            prev.get("pipeline_version") == cur_version
-            and prev.get("parquet_sha256") == hashlib.sha256(parquet_path.read_bytes()).hexdigest()
-        ):
-            return prev
+        try:
+            prev = json.loads(done_path.read_text(encoding="utf-8"))
+            assets_ok = (not save_curated_assets) or bool(prev.get("save_curated_assets", True))
+            clips_ok = (max_clips is None and prev.get("max_clips") is None) or (
+                prev.get("max_clips") == max_clips
+            ) or ("max_clips" not in prev)
+            cfg_ok = ("config_sha256" not in prev) or (prev.get("config_sha256") == cfg_fingerprint)
+            if (
+                prev.get("pipeline_version") == cur_version
+                and assets_ok
+                and clips_ok
+                and cfg_ok
+                and prev.get("parquet_sha256") == _sha256_file_streaming(parquet_path)
+            ):
+                return prev
+        except (json.JSONDecodeError, OSError, KeyError, TypeError):
+            pass
 
     t_start = time.perf_counter()
     items = adapter.list_items(max_items=max_clips)
@@ -356,28 +679,58 @@ def run_adapter_curation(
     tier_counts: Counter[str] = Counter()
     errors: list[dict[str, str]] = []
 
+    prefetch_workers = max(1, int(cfg.get("hardware.io_prefetch_workers", 1)))
     with adapter.open_session() as sess:
-        for spec in items:
-            try:
-                decoded = sess.decode_item(spec)
-                rec = engine.process_decoded_clip(
-                    decoded,
-                    corpus_name=spec.corpus_name,
-                    group_id=spec.group_id,
-                    anchor_xy_norm=spec.anchor_xy_norm,
-                    save_assets_dir=assets_dir,
-                )
-                rows.append(rec)
-                tier_counts[rec["clean_tier"]] += 1
-            except Exception as exc:
-                errors.append({"item_key": spec.item_key, "error": repr(exc)})
+        if prefetch_workers > 1 and len(items) > 1:
+            max_inflight = min(len(items), prefetch_workers * 2)
+            with ThreadPoolExecutor(max_workers=prefetch_workers) as pool_ex:
+                inflight: list[tuple[Any, Any]] = []
+                next_idx = 0
+                while next_idx < max_inflight:
+                    sp = items[next_idx]
+                    inflight.append((sp, pool_ex.submit(sess.decode_item, sp)))
+                    next_idx += 1
+                while inflight:
+                    spec, fut = inflight.pop(0)
+                    if next_idx < len(items):
+                        sp_n = items[next_idx]
+                        inflight.append((sp_n, pool_ex.submit(sess.decode_item, sp_n)))
+                        next_idx += 1
+                    try:
+                        decoded = fut.result()
+                        rec = engine.process_decoded_clip(
+                            decoded,
+                            corpus_name=spec.corpus_name,
+                            group_id=spec.group_id,
+                            anchor_xy_norm=spec.anchor_xy_norm,
+                            save_assets_dir=assets_dir,
+                        )
+                        rows.append(rec)
+                        tier_counts[rec["clean_tier"]] += 1
+                    except Exception as exc:
+                        errors.append({"item_key": spec.item_key, "error": repr(exc)})
+        else:
+            for spec in items:
+                try:
+                    decoded = sess.decode_item(spec)
+                    rec = engine.process_decoded_clip(
+                        decoded,
+                        corpus_name=spec.corpus_name,
+                        group_id=spec.group_id,
+                        anchor_xy_norm=spec.anchor_xy_norm,
+                        save_assets_dir=assets_dir,
+                    )
+                    rows.append(rec)
+                    tier_counts[rec["clean_tier"]] += 1
+                except Exception as exc:
+                    errors.append({"item_key": spec.item_key, "error": repr(exc)})
 
     if rows:
         tmp_pq = out_p / f".{shard_label}.curated.parquet.tmp"
-        table = pa.Table.from_pylist(rows)
+        table = pa.Table.from_pylist(rows, schema=CURATED_PARQUET_SCHEMA)
         pq.write_table(table, str(tmp_pq), compression="zstd")
         tmp_pq.replace(parquet_path)
-        pq_sha256 = hashlib.sha256(parquet_path.read_bytes()).hexdigest()
+        pq_sha256 = _sha256_file_streaming(parquet_path)
     else:
         pq_sha256 = ""
 
@@ -392,6 +745,9 @@ def run_adapter_curation(
         "pipeline_version": cur_version,
         "engine_commit_hash": engine_sha,
         "engine_git_dirty": engine_dirty,
+        "config_sha256": cfg_fingerprint,
+        "save_curated_assets": bool(save_curated_assets),
+        "max_clips": max_clips,
         "corpus": adapter.corpus_name,
         "shard_label": shard_label,
         "attempted_clips": len(items),
@@ -430,7 +786,7 @@ def run_volume_curation(
         cfg.get("paths.avspeech_annotations_dir"),
         volume_label=volume_label,
         shm_dir=cfg.get("paths.shm_staging_dir", "/root/group-shared/voiceprint/work/avtse_engine_staging"),
-        min_shm_free_mb=int(cfg.get("paths.min_shm_free_mb", 2048)),
+        min_shm_free_mb=int(cfg.get("paths.min_shm_free_mb", 4096)),
     )
     return run_adapter_curation(
         cfg,
@@ -460,7 +816,7 @@ def build_corpus_adapter(
             cfg.get("paths.avspeech_annotations_dir"),
             volume_label=volume_label,
             shm_dir=shm_d,
-            min_shm_free_mb=int(cfg.get("paths.min_shm_free_mb", 2048)),
+            min_shm_free_mb=int(cfg.get("paths.min_shm_free_mb", 4096)),
         )
     if corpus_type == "directory_tree":
         if not source_path:
@@ -470,6 +826,14 @@ def build_corpus_adapter(
         if not source_path:
             raise ValueError("--source-path is required for --corpus-type longform_dialog")
         return LongFormDialogCorpusAdapter(source_path, corpus_name=corpus_name, shm_dir=shm_d)
+    if corpus_type == "candor_zip":
+        if not source_path:
+            raise ValueError("--source-path is required for --corpus-type candor_zip")
+        return CANDORZipDialogAdapter(source_path, shm_dir=shm_d)
+    if corpus_type == "roomreader":
+        if not source_path:
+            raise ValueError("--source-path is required for --corpus-type roomreader")
+        return RoomReaderDialogAdapter(source_path, shm_dir=shm_d)
     if corpus_type == "jsonl_manifest":
         if not source_path:
             raise ValueError("--source-path is required for --corpus-type jsonl_manifest")

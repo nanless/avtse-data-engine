@@ -23,9 +23,9 @@ class _EmptyAdapter(BaseCorpusAdapter):
         return []
 
 
-def test_pipeline_version_bumped_to_2_1_0_and_git_hash_recorded(tmp_path: Path, monkeypatch) -> None:
+def test_pipeline_version_bumped_to_2_2_0_and_git_hash_recorded(tmp_path: Path, monkeypatch) -> None:
     cfg = load_config()
-    assert cfg.get("pipeline.version") == "2.1.0"
+    assert cfg.get("pipeline.version") == "2.2.0"
 
     sha, _ = get_engine_git_commit_info()
     repo_root = Path(__file__).resolve().parents[1]
@@ -38,30 +38,30 @@ def test_pipeline_version_bumped_to_2_1_0_and_git_hash_recorded(tmp_path: Path, 
     summary = run_adapter_curation(
         cfg,
         _EmptyAdapter(),
-        shard_label="unit_v2p1",
+        shard_label="unit_v2p2",
         out_dir=tmp_path,
         device_id=0,
         skip_if_done=False,
     )
-    done_file = tmp_path / "unit_v2p1.done.json"
+    done_file = tmp_path / "unit_v2p2.done.json"
     assert done_file.is_file()
     persisted = json.loads(done_file.read_text(encoding="utf-8"))
-    assert persisted["pipeline_version"] == "2.1.0"
+    assert persisted["pipeline_version"] == "2.2.0"
     assert persisted["engine_commit_hash"] == expected_sha
     assert isinstance(persisted["engine_git_dirty"], bool)
     assert summary["engine_commit_hash"] == expected_sha
 
-    # Verify stale v1.0.0 done.json is NOT reused when skip_if_done=True
+    # Verify stale v2.1.0 done.json is NOT reused when skip_if_done=True (invalidates pre-fix shards!)
     pq_file = tmp_path / "stale_shard.curated.parquet"
     pq.write_table(pa.Table.from_pylist([{"clip_key": "x"}]), str(pq_file))
     import hashlib
     pq_sha = hashlib.sha256(pq_file.read_bytes()).hexdigest()
     stale_done = tmp_path / "stale_shard.done.json"
-    stale_done.write_text(json.dumps({"pipeline_version": "1.0.0", "parquet_sha256": pq_sha}), encoding="utf-8")
+    stale_done.write_text(json.dumps({"pipeline_version": "2.1.0", "parquet_sha256": pq_sha}), encoding="utf-8")
     refreshed = run_adapter_curation(
         cfg, _EmptyAdapter(), shard_label="stale_shard", out_dir=tmp_path, skip_if_done=True
     )
-    assert refreshed["pipeline_version"] == "2.1.0"
+    assert refreshed["pipeline_version"] == "2.2.0"
     assert refreshed["engine_commit_hash"] == expected_sha
 
 

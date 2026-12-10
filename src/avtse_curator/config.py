@@ -92,14 +92,28 @@ class CuratorConfig:
         if gold_bw < s1_bw:
             raise ValueError(f"tier_gold.min_eff_bandwidth_hz ({gold_bw}) < stage1 ({s1_bw})")
 
-        r_sum = (
-            float(self.get("dynamic_mixing.target_ratio_ss", 0.42))
-            + float(self.get("dynamic_mixing.target_ratio_sq", 0.23))
-            + float(self.get("dynamic_mixing.target_ratio_qs", 0.23))
-            + float(self.get("dynamic_mixing.target_ratio_qq", 0.12))
-        )
+        r_vals = [
+            float(self.get("dynamic_mixing.target_ratio_ss", 0.42)),
+            float(self.get("dynamic_mixing.target_ratio_sq", 0.23)),
+            float(self.get("dynamic_mixing.target_ratio_qs", 0.23)),
+            float(self.get("dynamic_mixing.target_ratio_qq", 0.12)),
+        ]
+        if any(r < 0.0 for r in r_vals):
+            raise ValueError(f"dynamic_mixing 4-state ratios must be >= 0.0, got {r_vals}")
+        r_sum = sum(r_vals)
         if abs(r_sum - 1.0) > 1e-2:
             raise ValueError(f"dynamic_mixing 4-state ratios must sum to 1.0, got {r_sum:.4f}")
+
+        reverb_pol = str(self.get("dynamic_mixing.rir.reverb_target_policy", "preserve_full"))
+        if reverb_pol not in ("preserve_full", "dereverb_50ms"):
+            raise ValueError(
+                f"dynamic_mixing.rir.reverb_target_policy must be 'preserve_full' or 'dereverb_50ms', got {reverb_pol!r}"
+            )
+
+        sg_win = int(self.get("visual.savgol_window_frames", 9))
+        sg_poly = int(self.get("visual.savgol_polyorder", 2))
+        if sg_win <= sg_poly:
+            raise ValueError(f"visual.savgol_window_frames ({sg_win}) must exceed savgol_polyorder ({sg_poly})")
 
 
 def load_config(

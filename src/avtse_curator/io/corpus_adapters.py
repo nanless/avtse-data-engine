@@ -50,19 +50,26 @@ class CorpusItemSpec:
     window_end_sec: float | None = None
 
 
-def extract_embedded_audio_to_wav(mp4_path: str | Path, dst_wav: str | Path, target_sr: int = 16000) -> Path:
+def extract_embedded_audio_to_wav(
+    mp4_path: str | Path,
+    dst_wav: str | Path,
+    target_sr: int = 16000,
+    *,
+    window_start_sec: float = 0.0,
+    window_end_sec: float | None = None,
+) -> Path:
     """Decode embedded audio from `.mp4`/`.mkv`/`.webm` with sub-ms A/V start-PTS synchronization.
 
-    Compares first audio frame PTS `a_t0` against first video frame PTS `v_t0`:
-      - If audio starts earlier than video (`a_t0 < v_t0`, e.g., AAC priming or B-frame CTS offset),
-        trims leading `round((v_t0 - a_t0) * target_sr)` audio samples.
-      - If audio starts later than video (`a_t0 > v_t0`), pads leading zeros so sample `0` aligns
-        strictly to video frame `0`.
+    Supports optional `[window_start_sec, window_end_sec]` seeking so long-form dialogs (30-60min)
+    decode ONLY the requested audio window instead of re-decoding the entire recording!
     """
     out_p = Path(dst_wav)
+    win_s0 = max(0.0, float(window_start_sec))
+    win_s1 = float(window_end_sec) if window_end_sec is not None else None
     chunks: list[np.ndarray] = []
     v_t0: float | None = None
     a_t0: float | None = None
+    first_chunk_t: float | None = None
 
     with av.open(str(mp4_path)) as container:
         if not container.streams.audio:
@@ -75,10 +82,20 @@ def extract_embedded_audio_to_wav(mp4_path: str | Path, dst_wav: str | Path, tar
         if astream.start_time is not None and astream.time_base is not None:
             a_t0 = float(astream.start_time * astream.time_base)
 
+        origin_t = v_t0 if v_t0 is not None else (a_t0 if a_t0 is not None else 0.0)
+        if win_s0 >= 2.0 and astream.time_base is not None:
+            seek_sec = max(origin_t, origin_t + win_s0 - 0.5)
+            container.seek(int(seek_sec / float(astream.time_base)), stream=astream, backward=True)
+
         resampler = av.AudioResampler(format="fltp", layout="mono", rate=int(target_sr))
         for frame in container.decode(astream):
-            if a_t0 is None and frame.time is not None:
-                a_t0 = float(frame.time)
+            ft = float(frame.time) if frame.time is not None else None
+            if a_t0 is None and ft is not None:
+                a_t0 = ft
+            if win_s1 is not None and ft is not None and (ft - origin_t) > (win_s1 + 0.5):
+                break
+            if first_chunk_t is None and ft is not None:
+                first_chunk_t = ft
             for rframe in resampler.resample(frame):
                 chunks.append(rframe.to_ndarray().reshape(-1).astype(np.float32))
         for rframe in resampler.resample(None):
@@ -88,7 +105,18 @@ def extract_embedded_audio_to_wav(mp4_path: str | Path, dst_wav: str | Path, tar
         raise ValueError(f"Empty audio decoded from {mp4_path}")
     mono = np.concatenate(chunks, axis=0)
 
-    if v_t0 is not None and a_t0 is not None and abs(v_t0 - a_t0) <= 0.50:
+    if win_s0 > 0.0 or win_s1 is not None:
+        base_t = first_chunk_t if first_chunk_t is not None else (a_t0 if a_t0 is not None else origin_t)
+        target_start_t = origin_t + win_s0
+        delta_samples = round((target_start_t - base_t) * float(target_sr))
+        if delta_samples > 0:
+            mono = mono[delta_samples:] if delta_samples < len(mono) else np.zeros(0, dtype=np.float32)
+        elif delta_samples < 0:
+            mono = np.pad(mono, (-delta_samples, 0), mode="constant")
+        if win_s1 is not None:
+            max_samps = max(0, round((win_s1 - win_s0 + 0.1) * float(target_sr)))
+            mono = mono[:max_samps]
+    elif v_t0 is not None and a_t0 is not None and abs(v_t0 - a_t0) <= 0.50:
         delta_samples = round((v_t0 - a_t0) * float(target_sr))
         if delta_samples > 0 and delta_samples < len(mono):
             mono = mono[delta_samples:]
@@ -97,6 +125,38 @@ def extract_embedded_audio_to_wav(mp4_path: str | Path, dst_wav: str | Path, tar
 
     sf.write(str(out_p), mono, int(target_sr), subtype="FLOAT")
     return out_p
+
+
+def _extract_embedded_audio_with_flag(
+    mp4_path: str | Path,
+    dst_wav: str | Path,
+    target_sr: int = 16000,
+    *,
+    window_start_sec: float = 0.0,
+    window_end_sec: float | None = None,
+) -> tuple[Path, bool]:
+    out_p = extract_embedded_audio_to_wav(
+        mp4_path,
+        dst_wav,
+        target_sr=target_sr,
+        window_start_sec=window_start_sec,
+        window_end_sec=window_end_sec,
+    )
+    use_subwin = (float(window_start_sec) > 0.0) or (window_end_sec is not None)
+    aligned = False
+    try:
+        with av.open(str(mp4_path)) as c:
+            vs = c.streams.video[0] if c.streams.video else None
+            as_ = c.streams.audio[0] if c.streams.audio else None
+            vt = float(vs.start_time * vs.time_base) if (vs and vs.start_time is not None and vs.time_base) else None
+            at = float(as_.start_time * as_.time_base) if (as_ and as_.start_time is not None and as_.time_base) else None
+            if use_subwin:
+                aligned = vt is not None
+            elif vt is not None and at is not None and abs(vt - at) <= 0.50:
+                aligned = True
+    except Exception:
+        aligned = False
+    return out_p, aligned
 
 
 def decode_local_video_25fps_16k(
@@ -127,10 +187,17 @@ def decode_local_video_25fps_16k(
             group_id_override=gid,
         )
 
-    tmp_root = Path(shm_dir) if Path(shm_dir).exists() else Path(tempfile.gettempdir())
+    tmp_root = Path(shm_dir)
     tmp_root.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=tmp_root, prefix="avtse_emb_", suffix=".wav") as tmp_w:
-        extract_embedded_audio_to_wav(vp, tmp_w.name, target_sr=16000)
+        use_subwin = (float(window_start_sec) > 0.0) or (window_end_sec is not None)
+        _, aligned_to_v0 = _extract_embedded_audio_with_flag(
+            vp,
+            tmp_w.name,
+            target_sr=16000,
+            window_start_sec=window_start_sec if use_subwin else 0.0,
+            window_end_sec=window_end_sec if use_subwin else None,
+        )
         return decode_local_pair_25fps_16k(
             vp,
             Path(tmp_w.name),
@@ -139,6 +206,8 @@ def decode_local_video_25fps_16k(
             window_end_sec=window_end_sec,
             allow_generic_stem=True,
             group_id_override=gid,
+            audio_already_aligned_to_v0=aligned_to_v0,
+            audio_window_pre_sliced=use_subwin,
         )
 
 
@@ -160,7 +229,7 @@ def detect_hard_shot_cuts(frames_rgb: np.ndarray, hist_diff_thresh: float = 0.52
         small = cv2.resize(frames_rgb[t], (64, 64), interpolation=cv2.INTER_AREA)
         hsv = cv2.cvtColor(small, cv2.COLOR_RGB2HSV)
         h = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
-        cv2.normalize(h, h)
+        cv2.normalize(h, h, alpha=1.0, norm_type=cv2.NORM_L1)
         hists.append(h.reshape(-1))
 
     cuts = [0]
@@ -368,9 +437,18 @@ class LongFormDialogCorpusAdapter(BaseCorpusAdapter):
                     )
                 )
             else:
+                win_starts: list[float] = []
                 n_w = max(1, int(math.floor((dur - self.window_sec) / self.hop_sec)) + 1)
                 for w_i in range(n_w):
-                    s0 = round(w_i * self.hop_sec, 3)
+                    win_starts.append(round(w_i * self.hop_sec, 3))
+                # Cover trailing tail (>= 1.0s) that `floor((dur - win) / hop) + 1` previously dropped!
+                last_end = win_starts[-1] + self.window_sec
+                if (dur - last_end) >= 1.0:
+                    tail_s0 = round(max(0.0, dur - self.window_sec), 3)
+                    if tail_s0 > win_starts[-1] + 0.5:
+                        win_starts.append(tail_s0)
+
+                for w_i, s0 in enumerate(win_starts):
                     s1 = round(min(dur, s0 + self.window_sec), 3)
                     if s1 - s0 < 2.0:
                         continue
@@ -494,5 +572,7 @@ SUPPORTED_ADAPTER_TYPES: Sequence[str] = (
     "avspeech_conformed",
     "directory_tree",
     "longform_dialog",
+    "candor_zip",
+    "roomreader",
     "jsonl_manifest",
 )

@@ -163,11 +163,12 @@ def evaluate_five_stage_clean_gates(
     elif vm.segment_reject_code == "boundary_error":
         _fail("stage4_purity", "boundary_error", "untrimmed_bleed")
     min_sp_s = float(s1.get("min_active_speech_sec", 1.20))
-    if raw_sec < min_sp_s or act_rms < float(s1.get("min_active_rms_dbfs", -48.0)):
+    min_rms_db = float(s1.get("min_active_rms_dbfs", -48.0))
+    if raw_sec < min_sp_s or act_rms < min_rms_db:
         _fail("stage1_signal", "silent_or_short_speech", f"raw_sec={raw_sec},rms={act_rms}")
     if clip_r > float(s1.get("max_clipping_ratio", 0.0020)):
         _fail("stage1_signal", "audio_clipping", f"clip={clip_r}")
-    if act_rms >= -48.0 and eff_bw < float(s1.get("min_eff_bandwidth_hz", 6400.0)):
+    if act_rms >= min_rms_db and eff_bw < float(s1.get("min_eff_bandwidth_hz", 6400.0)):
         _fail("stage1_signal", "narrowband_audio", f"bw={eff_bw}")
 
     if vm.face_presence_ratio < float(s2.get("min_face_presence_ratio", 0.85)) or not vm.anchor_matched or vm.anchor_norm_dist > float(s2.get("anchor_max_norm_dist", 0.28)):
@@ -183,11 +184,36 @@ def evaluate_five_stage_clean_gates(
         _fail("stage4_purity", "speaker_switch", f"sv={min_sliding_sv_cos:.3f}")
     if bgm_enr > float(s4.get("max_bgm_enr_db", -14.0)) or (brouhaha_snr_db is not None and brouhaha_snr_db < float(s4.get("min_hard_snr_db", 5.0))):
         _fail("stage4_purity", "severe_background_interference", f"bgm={bgm_enr},snr={brouhaha_snr_db}")
+    # Prevent unextractable fragmented spans (`seg.is_valid == False`) from ever slipping through as admitted!
+    if vm.segment_reject_code is not None and vm.segment_reject_code not in ("cut_error", "boundary_error"):
+        _fail("stage4_purity", "insufficient_clean_span", f"seg_reject={vm.segment_reject_code}")
     if not reasons and act_sec < min_sp_s:
         _fail("stage4_purity", "insufficient_clean_span", f"clean_sec={act_sec}<{min_sp_s}")
 
     if reasons:
-        tier = "REJECTED"
+        # Optional Phase-2/3 4-tier routing: route clips with ONLY soft borderline uncertainty
+        # (no hard signal/cut/voiceover/overlap/extreme-desync defects) to `BORDERLINE_REVIEW` for Omni LLM judge!
+        hard_defects = {
+            "silent_or_short_speech",
+            "audio_clipping",
+            "narrowband_audio",
+            "cut_error",
+            "low_face_presence",
+            "static_lip_voiceover",
+            "boundary_error",
+            "crosstalk_overlap",
+        }
+        enable_borderline = bool(cfg.get("enable_borderline_tier", False))
+        if (
+            enable_borderline
+            and not any(r in hard_defects for r in reasons)
+            and abs(int(vm.global_av_lag_frames)) <= 4
+            and min_sliding_sv_cos >= 0.36
+            and bgm_enr <= -10.0
+        ):
+            tier = "BORDERLINE_REVIEW"
+        else:
+            tier = "REJECTED"
     else:
         is_gold = (
             eff_bw >= float(gc.get("min_eff_bandwidth_hz", 7000.0))
@@ -197,7 +223,7 @@ def evaluate_five_stage_clean_gates(
             and min_sliding_sv_cos >= float(gc.get("min_sliding_sv_cos", 0.52))
             and vm.face_presence_ratio >= float(gc.get("min_face_presence_ratio", 0.95))
             and vm.av_sync_mean >= float(gc.get("min_av_sync_mean", 0.55))
-            and (brouhaha_snr_db is None or brouhaha_snr_db >= float(gc.get("min_brouhaha_snr_db", 16.0)))
+            and (brouhaha_snr_db is not None and brouhaha_snr_db >= float(gc.get("min_brouhaha_snr_db", 16.0)))
         )
         tier = "TIER_GOLD" if is_gold else "TIER_SILVER"
 

@@ -155,7 +155,12 @@ class MultiFaceDetector:
 
         if insightface_root is not None:
             root_p = Path(insightface_root)
-            if (root_p / "models" / "buffalo_l").is_dir() or (root_p / "buffalo_l").is_dir():
+            has_pack = (root_p / "models" / "buffalo_l").is_dir() or (root_p / "buffalo_l").is_dir()
+            if not has_pack and not allow_fallback:
+                raise FileNotFoundError(
+                    f"InsightFace buffalo_l pack not found under {root_p} (allow_fallback=False)"
+                )
+            if has_pack:
                 try:
                     import onnxruntime as ort
                     from insightface.app import FaceAnalysis
@@ -179,12 +184,127 @@ class MultiFaceDetector:
                 except Exception:
                     if not allow_fallback:
                         raise
+        elif not allow_fallback:
+            raise ValueError("insightface_root is required when allow_fallback=False")
 
         if self._fa is None and hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data"):
             cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
             if Path(cascade_path).is_file():
                 self._haar = cv2.CascadeClassifier(cascade_path)
                 self.backend = "opencv_haar"
+
+    def detect_boxes_kps_frame(self, frame_rgb: np.ndarray) -> list[tuple[np.ndarray, float, np.ndarray]]:
+        """Fast SCRFD-only detection returning `[(bbox_xyxy, score, kps5), ...]` without ArcFace/2d106."""
+        if self._fa is None or frame_rgb.ndim != 3 or frame_rgb.shape[2] != 3:
+            return []
+        bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+        bboxes, kpss = self._fa.det_model.detect(bgr, max_num=0, metric="default")
+        if bboxes is None or len(bboxes) == 0:
+            return []
+        out: list[tuple[np.ndarray, float, np.ndarray]] = []
+        for i in range(len(bboxes)):
+            score = float(bboxes[i, 4])
+            if score < self.det_thresh:
+                continue
+            bbox = np.asarray(bboxes[i, :4], dtype=np.float32)
+            kps5 = (
+                np.asarray(kpss[i], dtype=np.float32)
+                if (kpss is not None and i < len(kpss))
+                else _geometric_kps5_from_bbox(bbox)
+            )
+            out.append((bbox, score, kps5))
+        return out
+
+    def extract_arcface_embeddings_batch(
+        self,
+        frames_rgb: np.ndarray,
+        items: Sequence[tuple[int, np.ndarray]],
+        *,
+        batch_size: int = 32,
+    ) -> np.ndarray:
+        """Batch-extract 512-D L2-normalized ArcFace embeddings (`swapRB=False` directly on RGB crops)."""
+        if not items or self._fa is None or "recognition" not in self._fa.models:
+            return np.zeros((0, 512), dtype=np.float32)
+        from insightface.utils import face_align
+
+        rec = self._fa.models["recognition"]
+        crops: list[np.ndarray] = []
+        for t, kps5 in items:
+            crop = face_align.norm_crop(frames_rgb[int(t)], landmark=kps5, image_size=rec.input_size[0])
+            crops.append(crop)
+
+        embs: list[np.ndarray] = []
+        bs = max(1, int(batch_size))
+        for k0 in range(0, len(crops), bs):
+            sub = crops[k0 : k0 + bs]
+            n_real = len(sub)
+            if n_real < bs:
+                sub = list(sub) + [sub[0]] * (bs - n_real)
+            blob = cv2.dnn.blobFromImages(
+                sub,
+                1.0 / float(rec.input_std),
+                rec.input_size,
+                (float(rec.input_mean), float(rec.input_mean), float(rec.input_mean)),
+                swapRB=False,
+            )
+            net_out = np.asarray(rec.session.run(rec.output_names, {rec.input_name: blob})[0], dtype=np.float32)[:n_real]
+            norms = np.linalg.norm(net_out, axis=1, keepdims=True)
+            embs.append(np.where(norms > 1e-8, net_out / np.maximum(norms, 1e-8), 0.0).astype(np.float32))
+        return np.concatenate(embs, axis=0)
+
+    def populate_target_landmarks_106_batch(
+        self,
+        frames_rgb: np.ndarray,
+        target_dets: Sequence[FaceDetection | None],
+        *,
+        batch_size: int = 32,
+    ) -> None:
+        """Run `2d106det` in fixed-size GPU mini-batches strictly on the winning target face trajectory."""
+        if self._fa is None or "landmark_2d_106" not in self._fa.models:
+            return
+        from insightface.utils import face_align
+
+        lmk = self._fa.models["landmark_2d_106"]
+        in_sz = int(lmk.input_size[0])
+        todo: list[tuple[FaceDetection, np.ndarray, np.ndarray]] = []
+        for t, det in enumerate(target_dets):
+            if det is None or det.landmarks_106 is not None:
+                continue
+            bx = det.bbox_xyxy
+            w, h = float(bx[2] - bx[0]), float(bx[3] - bx[1])
+            if w < 4.0 or h < 4.0:
+                continue
+            center = ((float(bx[0]) + float(bx[2])) * 0.5, (float(bx[1]) + float(bx[3])) * 0.5)
+            scale = float(in_sz) / (max(w, h) * 1.5)
+            aimg, M = face_align.transform(frames_rgb[t], center, in_sz, scale, 0.0)
+            todo.append((det, aimg, M))
+
+        bs = max(1, int(batch_size))
+        for k0 in range(0, len(todo), bs):
+            sub = todo[k0 : k0 + bs]
+            n_real = len(sub)
+            imgs_b = [x[1] for x in sub]
+            if n_real < bs:
+                imgs_b = imgs_b + [imgs_b[0]] * (bs - n_real)
+            blob = cv2.dnn.blobFromImages(
+                imgs_b,
+                1.0 / float(lmk.input_std),
+                tuple(lmk.input_size),
+                (float(lmk.input_mean), float(lmk.input_mean), float(lmk.input_mean)),
+                swapRB=False,
+            )
+            preds = np.asarray(lmk.session.run(lmk.output_names, {lmk.input_name: blob})[0], dtype=np.float32)[:n_real]
+            for (det, _, M), raw_p in zip(sub, preds):
+                p = raw_p.reshape((-1, 3)) if raw_p.size >= 3000 else raw_p.reshape((-1, 2))
+                if lmk.lmk_num < p.shape[0]:
+                    p = p[-lmk.lmk_num :, :]
+                p = p.copy()
+                p[:, 0:2] += 1.0
+                p[:, 0:2] *= float(in_sz // 2)
+                if p.shape[1] == 3:
+                    p[:, 2] *= float(in_sz // 2)
+                IM = cv2.invertAffineTransform(M)
+                det.landmarks_106 = np.asarray(face_align.trans_points(p, IM), dtype=np.float32)
 
     def detect_frame(self, frame_rgb: np.ndarray) -> list[FaceDetection]:
         if frame_rgb.ndim != 3 or frame_rgb.shape[2] != 3 or frame_rgb.shape[0] < 16 or frame_rgb.shape[1] < 16:
@@ -295,6 +415,141 @@ def deduplicate_frame_detections(
     return kept
 
 
+def _safe_cos(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.dot(a, b)) if a.shape == b.shape else 0.0
+
+
+def _compute_global_frame_cut_features(frames_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fast 64x64 YCrCb MAD + vectorized 16-bin Bhattacharyya global cut detector (<15ms/clip)."""
+    T = int(frames_rgb.shape[0]) if frames_rgb.ndim == 4 else 0
+    mad_a = np.zeros(T, dtype=np.float32)
+    bh_a = np.zeros(T, dtype=np.float32)
+    g_cuts = np.zeros(T, dtype=bool)
+    if T <= 1 or frames_rgb.shape[1] <= 0 or frames_rgb.shape[2] <= 0:
+        return mad_a, bh_a, g_cuts
+    yc = np.empty((T, 64, 64, 3), dtype=np.uint8)
+    for t in range(T):
+        yc[t] = cv2.cvtColor(cv2.resize(frames_rgb[t], (64, 64), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2YCrCb)
+    df = np.abs(yc[1:].astype(np.float32) - yc[:-1].astype(np.float32)) / 255.0
+    mad_a[1:] = np.mean(0.50 * df[..., 0] + 0.25 * df[..., 1] + 0.25 * df[..., 2], axis=(1, 2)).astype(np.float32)
+    b16 = yc >> 4
+    hists = np.zeros((T, 3, 16), dtype=np.float32)
+    inv_n = 1.0 / float(64 * 64)
+    for c in range(3):
+        fc = b16[:, :, :, c].reshape(T, -1)
+        for t in range(T):
+            hists[t, c] = np.bincount(fc[t], minlength=16)[:16] * inv_n
+    bc = np.sum(np.sqrt(np.maximum(hists[1:] * hists[:-1], 0.0)), axis=2)
+    bh_a[1:] = np.max(np.sqrt(np.maximum(0.0, 1.0 - np.minimum(1.0, bc))), axis=1).astype(np.float32)
+    g_cuts[1:] = (bh_a[1:] >= 0.42) | (mad_a[1:] >= 0.20) | ((mad_a[1:] >= 0.12) & (bh_a[1:] >= 0.22))
+    return mad_a, bh_a, g_cuts
+
+
+def _detect_clip_batched_insightface(
+    frames_rgb: np.ndarray,
+    detector: MultiFaceDetector,
+    *,
+    stride: int,
+    rec_keyframe_stride: int,
+    duplicate_box_cos_thresh: float,
+    g_cuts: np.ndarray,
+) -> list[list[FaceDetection]]:
+    """5x-7x faster InsightFace pass: strided SCRFD + cut/anchor overrides + batched (b=32) ArcFace."""
+    T = int(frames_rgb.shape[0])
+    det_stride = max(1, int(stride))
+    rec_stride = max(1, int(rec_keyframe_stride))
+    anchor_lim = min(T, 25)
+
+    # 1. SCRFD boxes+kps5 on anchor window (full 25Hz), strided frames, and global shot-cut boundaries
+    raw_bk: list[list[tuple[np.ndarray, float, np.ndarray]] | None] = [None] * T
+    det_indices: list[int] = []
+    for t in range(T):
+        if t < anchor_lim or (t % det_stride == 0) or t == T - 1 or bool(g_cuts[t]):
+            raw_bk[t] = detector.detect_boxes_kps_frame(frames_rgb[t])
+            det_indices.append(t)
+
+    # Interpolate skipped single-face frames cleanly when IoU >= 0.55 and cut-free
+    for idx_i in range(len(det_indices) - 1):
+        t0, t1 = det_indices[idx_i], det_indices[idx_i + 1]
+        if t1 - t0 <= 1:
+            continue
+        b0 = raw_bk[t0] or []
+        b1 = raw_bk[t1] or []
+        can_interp = (
+            len(b0) == 1
+            and len(b1) == 1
+            and not bool(np.any(g_cuts[t0 + 1 : t1 + 1]))
+            and bbox_iou(b0[0][0], b1[0][0]) >= 0.55
+        )
+        for t in range(t0 + 1, t1):
+            if can_interp:
+                alpha = float(t - t0) / float(t1 - t0)
+                bx = ((1.0 - alpha) * b0[0][0] + alpha * b1[0][0]).astype(np.float32)
+                sc = (1.0 - alpha) * b0[0][1] + alpha * b1[0][1]
+                kp = ((1.0 - alpha) * b0[0][2] + alpha * b1[0][2]).astype(np.float32)
+                raw_bk[t] = [(bx, float(sc), kp)]
+            else:
+                raw_bk[t] = list(b0)
+
+    # 2. Select faces needing batched ArcFace (first non-empty frame, cut frames, multi-face, periodic keyframes, jumps)
+    arc_requests: list[tuple[int, int, np.ndarray]] = []  # (t, face_idx, kps5)
+    need_arc: list[list[bool]] = []
+    first_seen = False
+    prev_single_box: np.ndarray | None = None
+    for t in range(T):
+        bk = raw_bk[t] or []
+        flags = [False] * len(bk)
+        if not bk:
+            prev_single_box = None
+            need_arc.append(flags)
+            continue
+        is_key = (
+            (not first_seen)
+            or bool(g_cuts[t])
+            or len(bk) > 1
+            or (prev_single_box is None)  # Force fresh ArcFace after any empty or multi-face frame (anti-swap!)
+            or (t < anchor_lim and t % 3 == 0)
+            or (t % rec_stride == 0)
+            or t == T - 1
+        )
+        if not is_key and len(bk) == 1 and prev_single_box is not None:
+            if bbox_iou(prev_single_box, bk[0][0]) < 0.55:
+                is_key = True
+        if is_key:
+            for fi, (_, _, kp) in enumerate(bk):
+                flags[fi] = True
+                arc_requests.append((t, fi, kp))
+            first_seen = True
+        prev_single_box = bk[0][0] if len(bk) == 1 else None
+        need_arc.append(flags)
+
+    embs_batch = detector.extract_arcface_embeddings_batch(
+        frames_rgb, [(t, kp) for (t, _, kp) in arc_requests], batch_size=32
+    )
+    emb_map: dict[tuple[int, int], np.ndarray] = {}
+    if len(embs_batch) == len(arc_requests):
+        for req_i, (t, fi, _) in enumerate(arc_requests):
+            emb_map[(t, fi)] = embs_batch[req_i]
+
+    all_dets: list[list[FaceDetection]] = [[] for _ in range(T)]
+    last_emb: np.ndarray | None = None
+    for t in range(T):
+        bk = raw_bk[t] or []
+        frame_dets: list[FaceDetection] = []
+        for fi, (bx, sc, kp) in enumerate(bk):
+            emb = emb_map.get((t, fi))
+            if emb is None:
+                emb = last_emb.copy() if last_emb is not None else _patch_appearance_embedding(frames_rgb[t], bx)
+            else:
+                if len(bk) == 1:
+                    last_emb = emb
+            frame_dets.append(
+                FaceDetection(bbox_xyxy=bx, score=sc, kps5=kp, embedding=emb, landmarks_106=None)
+            )
+        all_dets[t] = deduplicate_frame_detections(frame_dets, cos_thresh=duplicate_box_cos_thresh)
+    return all_dets
+
+
 def track_target_and_competitors(
     frames_rgb: np.ndarray,
     detector: MultiFaceDetector,
@@ -304,6 +559,8 @@ def track_target_and_competitors(
     viterbi_switch_penalty: float = 0.35,
     duplicate_box_cos_thresh: float = 0.92,
     detect_stride: int = 1,
+    rec_keyframe_stride: int = 5,
+    fast_batched: bool = True,
 ) -> TrackedClipFaces:
     """Run anchor-locked multi-face detection + Viterbi dynamic-programming anti-swap tracking."""
     if frames_rgb.ndim != 4 or frames_rgb.shape[0] == 0:
@@ -318,13 +575,25 @@ def track_target_and_competitors(
 
     T, H, W = frames_rgb.shape[:3]
     stride = max(1, int(detect_stride))
-    all_dets: list[list[FaceDetection]] = [[] for _ in range(T)]
-    last_dets: list[FaceDetection] = []
-    for t in range(T):
-        if t % stride == 0:
-            raw_d = detector.detect_frame(frames_rgb[t])
-            last_dets = deduplicate_frame_detections(raw_d, cos_thresh=duplicate_box_cos_thresh)
-        all_dets[t] = list(last_dets)
+    pre_mad, pre_bh, g_cuts = _compute_global_frame_cut_features(frames_rgb)
+    use_batched = bool(fast_batched and getattr(detector, "_fa", None) is not None)
+    if use_batched:
+        all_dets = _detect_clip_batched_insightface(
+            frames_rgb,
+            detector,
+            stride=stride,
+            rec_keyframe_stride=rec_keyframe_stride,
+            duplicate_box_cos_thresh=duplicate_box_cos_thresh,
+            g_cuts=g_cuts,
+        )
+    else:
+        all_dets = [[] for _ in range(T)]
+        last_dets: list[FaceDetection] = []
+        for t in range(T):
+            if t % stride == 0:
+                raw_d = detector.detect_frame(frames_rgb[t])
+                last_dets = deduplicate_frame_detections(raw_d, cos_thresh=duplicate_box_cos_thresh)
+            all_dets[t] = list(last_dets)
 
     valid_anchor: tuple[float, float] | None = None
     if anchor_xy_norm is not None:
@@ -382,7 +651,7 @@ def track_target_and_competitors(
         n_states = len(cands) + 1
         emit = np.full(n_states, -0.15, dtype=np.float64)
         for k, det in enumerate(cands):
-            cos_p = float(np.dot(det.embedding, proto))
+            cos_p = _safe_cos(det.embedding, proto)
             anchor_bonus = 2.0 if (t == anchor_frame and det is anchor_det) else 0.0
             emit[k] = 0.75 * cos_p + 0.25 * det.score + anchor_bonus
 
@@ -403,7 +672,7 @@ def track_target_and_competitors(
             for j in range(n_prev):
                 if k < len(cands) and j < len(prev_cands):
                     iou = bbox_iou(prev_cands[j].bbox_xyxy, cands[k].bbox_xyxy)
-                    cos_step = float(np.dot(prev_cands[j].embedding, cands[k].embedding))
+                    cos_step = _safe_cos(prev_cands[j].embedding, cands[k].embedding)
                     trans = 0.45 * iou + 0.45 * cos_step
                     if iou < 0.15 and cos_step < 0.65:
                         trans -= float(viterbi_switch_penalty)
@@ -434,10 +703,11 @@ def track_target_and_competitors(
     for t in range(T):
         cands = all_dets[t]
         sel = chosen[t]
-        if sel < len(cands) and float(np.dot(cands[sel].embedding, proto)) >= 0.35:
+        if sel < len(cands) and _safe_cos(cands[sel].embedding, proto) >= 0.35:
             target_present[t] = True
             target_dets[t] = cands[sel]
-            valid_embs.append(cands[sel].embedding)
+            if cands[sel].embedding.shape == proto.shape:
+                valid_embs.append(cands[sel].embedding)
             comp_dets[t] = [c for idx_c, c in enumerate(cands) if idx_c != sel]
         else:
             target_present[t] = False
@@ -447,7 +717,12 @@ def track_target_and_competitors(
     if valid_embs:
         proto = _l2_norm(np.mean(np.stack(valid_embs, axis=0), axis=0))
 
-    cut_rep = detect_visual_cuts_and_jumps(frames_rgb, target_present, target_dets)
+    if use_batched:
+        detector.populate_target_landmarks_106_batch(frames_rgb, target_dets, batch_size=32)
+
+    cut_rep = detect_visual_cuts_and_jumps(
+        frames_rgb, target_present, target_dets, precomputed_mad=pre_mad, precomputed_bhatt=pre_bh
+    )
     return TrackedClipFaces(
         num_frames=T,
         frame_height=H,
@@ -480,6 +755,9 @@ def detect_visual_cuts_and_jumps(
     frames_rgb: np.ndarray,
     target_present: np.ndarray,
     target_detections: Sequence[FaceDetection | None],
+    *,
+    precomputed_mad: np.ndarray | None = None,
+    precomputed_bhatt: np.ndarray | None = None,
 ) -> VisualCutJumpReport:
     T = int(len(target_present))
     cut_m = np.zeros(T, dtype=bool)
@@ -488,20 +766,11 @@ def detect_visual_cuts_and_jumps(
     sr_a, ec_a = np.ones(T, dtype=np.float32), np.ones(T, dtype=np.float32)
     if T <= 1:
         return VisualCutJumpReport(cut_m, mad_a, bh_a, iou_a, cj_a, sr_a, ec_a, [], [(0, T)] if T == 1 else [])
-    if frames_rgb.ndim == 4 and frames_rgb.shape[0] == T and frames_rgb.shape[1] > 0 and frames_rgb.shape[2] > 0:
-        yc = np.empty((T, 64, 64, 3), dtype=np.uint8)
-        for t in range(T):
-            yc[t] = cv2.cvtColor(cv2.resize(frames_rgb[t], (64, 64), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2YCrCb)
-        df = np.abs(yc[1:].astype(np.float32) - yc[:-1].astype(np.float32)) / 255.0
-        mad_a[1:] = np.mean(0.50 * df[..., 0] + 0.25 * df[..., 1] + 0.25 * df[..., 2], axis=(1, 2)).astype(np.float32)
-        b16 = yc >> 4
-        hists = np.zeros((T, 3, 16), dtype=np.float32)
-        for c in range(3):
-            fc = b16[:, :, :, c].reshape(T, -1)
-            for b in range(16):
-                hists[:, c, b] = np.mean(fc == b, axis=1)
-        bc = np.sum(np.sqrt(np.maximum(hists[1:] * hists[:-1], 0.0)), axis=2)
-        bh_a[1:] = np.max(np.sqrt(np.maximum(0.0, 1.0 - np.minimum(1.0, bc))), axis=1).astype(np.float32)
+    if precomputed_mad is not None and precomputed_bhatt is not None and len(precomputed_mad) == T:
+        mad_a = np.asarray(precomputed_mad, dtype=np.float32)
+        bh_a = np.asarray(precomputed_bhatt, dtype=np.float32)
+    elif frames_rgb.ndim == 4 and frames_rgb.shape[0] == T and frames_rgb.shape[1] > 0 and frames_rgb.shape[2] > 0:
+        mad_a, bh_a, _ = _compute_global_frame_cut_features(frames_rgb)
     pres = np.asarray(target_present, dtype=bool)
     last_t = 0 if (pres[0] and target_detections[0] is not None) else -1
     for t in range(1, T):
@@ -528,8 +797,18 @@ def detect_visual_cuts_and_jumps(
                     b_jump = bool(dxy > 0.35 * al or srat > 1.55 * (1.08**gap))
                     e_drop = bool(cs < 0.52 or (cs < 0.68 and dxy > 0.22 * al))
                 else:
-                    b_jump = bool(dxy > 0.45 or srat > 1.65)
-                    e_drop = bool(cs < 0.68)
+                    # On a static camera background (no global shot cut across the gap), a same-person
+                    # brief head turn-away & return should NOT be falsely flagged as a camera jump cut.
+                    static_bg = bool(
+                        float(np.max(mad_a[last_t + 1 : t + 1])) < 0.08
+                        and float(np.max(bh_a[last_t + 1 : t + 1])) < 0.18
+                    )
+                    if static_bg and cs >= 0.50:
+                        b_jump = bool(dxy > 0.85 or srat > 2.20)
+                        e_drop = False
+                    else:
+                        b_jump = bool(dxy > 0.45 or srat > 1.65)
+                        e_drop = bool(cs < 0.68)
             last_t = t
         cut_m[t] = bool(g_cut or b_jump or e_drop)
     cut_m[0] = False

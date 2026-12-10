@@ -4,11 +4,18 @@
 # ==============================================================================
 
 pipeline:
-  version: "2.1.0"
+  version: "2.2.0"
   video_fps: 25
   audio_sample_rate: 16000
   samples_per_video_frame: 640   # Exact integer lock: 16000 / 25 = 640 (40.0ms/frame)
   normalize_audio: false         # CRITICAL: Never RMS/peak-normalize windows independently
+  enable_early_exit: true        # Stage-0 audio fast-exit skips visual tracking on silent/narrowband/clipped dead clips
+  dnsmos_admitted_only: true     # Skip read-only DNSMOS scoring on rejected clips (~70% compute saved)
+
+hardware:
+  num_gpus: 2
+  io_prefetch_workers: 4
+  ort_gpu_mem_limit_gb: 6.0
 
 paths:
   tos_conformed_root: "/aispeech-cfs/voiceprint/data/multimodal/_local_overflow_20261118/multimodal/audio-visual/derived/avsr_reproduction/avspeech_scaled_v1/conformed"
@@ -29,6 +36,7 @@ models:
   talknet_asd_ckpt: "/root/group-shared/voiceprint/models/avtse_engine/pretrain_AVA.model"
 
 visual:
+  allow_detector_fallback: false # Production default: fail loudly if InsightFace buffalo_l is missing
   crop_size: 112                 # 112x112 full-face RGB preserving jaw/cheek/nods & closed-mouth context
   mouth_roi_size: 88             # Optional derived 88x88 mouth sub-crop
   savgol_window_frames: 9        # Zero-phase Savitzky-Golay on 5 rigid upper-face landmarks ONLY
@@ -37,6 +45,8 @@ visual:
   viterbi_switch_penalty: 0.35   # Anti-swap track penalty across co-occurring faces
   duplicate_box_cos_thresh: 0.92 # Face embedding cosine collision threshold
   min_valid_face_ratio: 0.85
+  detect_stride: 2               # Stride-2 SCRFD detection with cut-frame & first-second full 25Hz override
+  rec_keyframe_stride: 5         # Batched (b=32) ArcFace extraction cadence on steady single-face tracks
 
 arbitration_fsm:
   # Platinum self-enrollment pass thresholds (Pass 1)
@@ -113,25 +123,26 @@ dynamic_mixing:
   episode_min_s: 15.0
   episode_max_s: 45.0
   crossfade_ms: 20.0             # 20ms Half-Hann crossfade at clip boundaries (eliminates click shortcuts)
-  # Golden 4-state timeline ratio per episode:
+  # Golden 4-state timeline ratio per episode (actively enforced by timeline planner):
   target_ratio_ss: 0.42          # Target speaking + 1~3 interferers + noise
   target_ratio_sq: 0.23          # Target speaking solo + background noise
   target_ratio_qs: 0.23          # CRITICAL NEGATIVE: Target visible & silent + loud interferer (GT = 0)
   target_ratio_qq: 0.12          # Pure background noise, zero speech (GT = 0)
-  interferer_count_probs: [0.75, 0.20, 0.05]  # 1, 2, or 3 interfering speakers
+  full_ta_episode_prob: 0.10     # 10% full-episode target-absent (0% target speaking) hard-negative episodes
+  interferer_count_probs: [0.10, 0.65, 0.20, 0.05]  # 0, 1, 2, or 3 interfering speakers
   sir_db_range: [-10.0, 15.0]
   snr_db_range: [-5.0, 20.0]
   qs_hard_lip_motion_prob: 0.30  # 30% of QS uses non-vocal lip motion / desynced open-mouth video
   av_jitter_prob: 0.50
   av_jitter_max_frames: 3        # +-3 frames (+-120ms @ 25fps) global A/V offset robustness
   post_lock_occlusion_prob: 0.65
-  visual_occlusion_prob: 0.35
-  full_visual_dropout_prob: 0.10
   rir:
     enabled: true
+    reverb_target_policy: "preserve_full"  # "preserve_full" (unified natural reverb) | "dereverb_50ms" (ablation)
+    reverb_tail_collar_sec: 0.24           # 240ms natural room ring-down collar at turn offset
     rt60_range_s: [0.15, 0.70]
     early_reflection_ms: 50.0
-    natural_reverb_c50_guard_db: 15.0    # Target GT = direct sound + first 50ms early reflections
+    natural_reverb_c50_guard_db: 15.0      # Skip synthetic RIR when clip median C50 < 15 dB (anti-double-reverb)
 
 loss:
   stft_weight: 0.5

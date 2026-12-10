@@ -8,13 +8,16 @@ from avtse_curator.io.corpus_adapters import (
     CorpusItemSpec,
     DirectoryVideoCorpusAdapter,
     JSONLManifestCorpusAdapter,
+    LongFormDialogCorpusAdapter,
     detect_hard_shot_cuts,
     extract_embedded_audio_to_wav,
 )
+from avtse_curator.io.dialog_corpora import CANDORZipDialogAdapter, RoomReaderDialogAdapter
 from avtse_curator.io.tos_conformed import (
     ConformedColdSnapshot,
     DecodedAVClip,
     decode_local_pair_25fps_16k,
+    decode_pair_bytes_25fps_16k,
     parse_clip_stem,
 )
 
@@ -23,13 +26,17 @@ __all__ = [
     "AVSpeechConformedAdapter",
     "AVSpeechMetadataIndex",
     "BaseCorpusAdapter",
+    "CANDORZipDialogAdapter",
     "CompanionCorpusStatus",
     "ConformedColdSnapshot",
     "CorpusItemSpec",
     "DecodedAVClip",
     "DirectoryVideoCorpusAdapter",
     "JSONLManifestCorpusAdapter",
+    "LongFormDialogCorpusAdapter",
+    "RoomReaderDialogAdapter",
     "decode_local_pair_25fps_16k",
+    "decode_pair_bytes_25fps_16k",
     "detect_hard_shot_cuts",
     "extract_embedded_audio_to_wav",
     "inspect_companion_corpora",

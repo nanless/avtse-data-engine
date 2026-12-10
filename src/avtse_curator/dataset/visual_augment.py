@@ -38,7 +38,7 @@ def palindrome_loop_frames(frames: np.ndarray, target_len: int) -> np.ndarray:
     if K >= target_len:
         return frames[:target_len].copy()
 
-    cycle = np.concatenate([frames, frames[-2:0:-1]], axis=0) if K > 2 else np.concatenate([frames, frames[::-1]], axis=0)
+    cycle = np.concatenate([frames, frames[-2:0:-1]], axis=0) if K > 2 else frames
     reps = (target_len + len(cycle) - 1) // len(cycle)
     tiled = np.tile(cycle, (reps, 1, 1, 1))[:target_len]
     return np.ascontiguousarray(tiled, dtype=frames.dtype)
@@ -99,6 +99,39 @@ def apply_global_av_micro_jitter(
     return np.concatenate([video_frames[k_abs:], pad], axis=0)
 
 
+def shift_1d_edge(arr: np.ndarray, offset_frames: int) -> np.ndarray:
+    """Shift a 1D per-frame label array by `offset_frames` identically to `apply_global_av_micro_jitter`."""
+    k = int(offset_frames)
+    if k == 0 or len(arr) == 0:
+        return arr.copy()
+    T = len(arr)
+    if abs(k) >= T:
+        return np.repeat(arr[:1] if k > 0 else arr[-1:], T, axis=0)
+    if k > 0:
+        return np.concatenate([np.repeat(arr[:1], k, axis=0), arr[: T - k]], axis=0)
+    k_abs = -k
+    return np.concatenate([arr[k_abs:], np.repeat(arr[-1:], k_abs, axis=0)], axis=0)
+
+
+def apply_piecewise_freeze_with_mask(
+    video_frames: np.ndarray,
+    rng: np.random.Generator,
+    *,
+    freeze_len_frames: int = 8,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Simulate streaming packet-stall & catch-up, returning `(video_out, freeze_mask_25hz)`."""
+    T = len(video_frames)
+    out = video_frames.copy()
+    freeze_mask = np.zeros(T, dtype=bool)
+    k = min(int(freeze_len_frames), T // 4)
+    if k < 2 or T < 12 or (T - k - 1) <= 2:
+        return out, freeze_mask
+    st = int(rng.integers(2, T - k - 1))
+    out[st : st + k] = out[st : st + 1]
+    freeze_mask[st : st + k] = True
+    return out, freeze_mask
+
+
 def apply_piecewise_freeze_and_catchup(
     video_frames: np.ndarray,
     rng: np.random.Generator,
@@ -106,13 +139,7 @@ def apply_piecewise_freeze_and_catchup(
     freeze_len_frames: int = 8,
 ) -> np.ndarray:
     """Simulate real streaming packet-stall & catch-up (`k` frozen frames -> jump ahead `k` frames)."""
-    T = len(video_frames)
-    out = video_frames.copy()
-    k = min(int(freeze_len_frames), T // 4)
-    if k < 2 or T < 12 or (T - k - 1) <= 2:
-        return out
-    st = int(rng.integers(2, T - k - 1))
-    out[st : st + k] = out[st : st + 1]
+    out, _ = apply_piecewise_freeze_with_mask(video_frames, rng, freeze_len_frames=freeze_len_frames)
     return out
 
 
@@ -169,6 +196,9 @@ OCCLUSION_SOURCE_REAL = 1
 OCCLUSION_SOURCE_SYNTHETIC = 2
 OCCLUSION_SOURCE_DROPOUT = 3
 
+OCCLUSION_BLACKOUT = 4
+OCCLUSION_FREEZE = 5
+
 
 def apply_post_lock_occlusion_event(
     video_frames: np.ndarray,
@@ -179,14 +209,17 @@ def apply_post_lock_occlusion_event(
     occlusion_type: int,
     occlusion_source: int = OCCLUSION_SOURCE_SYNTHETIC,
 ) -> tuple[np.ndarray, float]:
-    """Render realistic post-lock `half_occlusion (1)`, `full_occlusion (2)`, or `turn_away (3)` on `[st:ed]`."""
+    """Render realistic post-lock `half_occlusion (1)`, `full_occlusion (2)`, `turn_away (3)`, `blackout (4)`, or `freeze (5)`."""
     T, H, W, _ = video_frames.shape
     st, ed = max(0, int(start_frame)), min(T, int(end_frame))
     out = video_frames.copy()
     if ed <= st or T == 0:
         return out, 0.0
-    if occlusion_source == OCCLUSION_SOURCE_DROPOUT:
-        if int(occlusion_type) == 3 or rng.random() < 0.50:
+    if occlusion_source == OCCLUSION_SOURCE_DROPOUT or int(occlusion_type) in (OCCLUSION_BLACKOUT, OCCLUSION_FREEZE):
+        if int(occlusion_type) == OCCLUSION_FREEZE:
+            ref_idx = max(0, st - 1)
+            out[st:ed] = out[ref_idx : ref_idx + 1]
+        elif int(occlusion_type) in (3, OCCLUSION_BLACKOUT) or rng.random() < 0.50:
             out[st:ed] = 0
         else:
             ref_idx = max(0, st - 1)
