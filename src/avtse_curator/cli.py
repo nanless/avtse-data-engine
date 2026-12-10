@@ -562,34 +562,39 @@ def main_dedup_speakers() -> None:
     """Run Stage-1.5 bimodal speaker deduplication & train/test quarantine manifest generation."""
     from avtse_curator.pipeline.speaker_dedup import (
         cluster_and_quarantine_speaker_leakage,
-        collect_speaker_records_from_assets,
+        load_identity_records_from_assets,
     )
 
     ap = argparse.ArgumentParser(description="Stage-1.5 bimodal speaker deduplication & train/test leakage quarantine")
     ap.add_argument("--train-assets-dirs", nargs="+", required=True, help="One or more curated train asset directories")
     ap.add_argument("--eval-assets-dirs", nargs="*", default=[], help="Curated val/test asset directories (protected)")
     ap.add_argument("--out-manifest", required=True, help="Output dedup_manifest.json path")
-    ap.add_argument("--voice-cos-thresh", type=float, default=0.72)
-    ap.add_argument("--face-cos-thresh", type=float, default=0.58)
+    ap.add_argument("--bimodal-sv-thresh", type=float, default=0.62)
+    ap.add_argument("--bimodal-face-thresh", type=float, default=0.55)
     args = ap.parse_args()
 
     records = []
     for d in args.train_assets_dirs:
-        records.extend(collect_speaker_records_from_assets(d, split="train"))
+        records.extend(load_identity_records_from_assets(d, split="train"))
     for d in args.eval_assets_dirs:
-        records.extend(collect_speaker_records_from_assets(d, split="test"))
+        records.extend(load_identity_records_from_assets(d, split="test"))
     res = cluster_and_quarantine_speaker_leakage(
         records,
-        voice_cos_thresh=float(args.voice_cos_thresh),
-        face_cos_thresh=float(args.face_cos_thresh),
+        bimodal_sv_thresh=float(args.bimodal_sv_thresh),
+        bimodal_face_thresh=float(args.bimodal_face_thresh),
     )
+    # Include both clip_id -> cluster_id AND group_id -> cluster_id so `.neg.npz` files stay mapped to the exact same cluster!
+    clip_to_cluster = dict(res["cluster_ids"])
+    for rec in records:
+        if rec.clip_id in clip_to_cluster and rec.group_id not in clip_to_cluster:
+            clip_to_cluster[rec.group_id] = clip_to_cluster[rec.clip_id]
     payload = {
-        "total_records": res.total_records,
-        "num_clusters": res.num_clusters,
-        "train_eval_cluster_overlap": len(res.leaked_clusters),
-        "leaked_clusters": sorted(res.leaked_clusters),
-        "quarantined_clip_ids": sorted(res.quarantined_train_ids),
-        "clip_to_cluster_id": res.cluster_ids,
+        "total_records": res["total_records"],
+        "num_clusters": res["num_clusters"],
+        "train_eval_cluster_overlap": res["train_eval_cluster_overlap"],
+        "quarantined_clip_ids": list(res["quarantined_train_ids"]),
+        "quarantine_reasons": dict(res["quarantine_reasons"]),
+        "clip_to_cluster_id": clip_to_cluster,
     }
     out_p = Path(args.out_manifest)
     out_p.parent.mkdir(parents=True, exist_ok=True)
