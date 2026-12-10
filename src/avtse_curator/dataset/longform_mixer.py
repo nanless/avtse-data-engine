@@ -693,53 +693,89 @@ class LongFormAVTSEDataset(Dataset):
         p_int_given_s = r_ss / max(r_ss + r_sq, 1e-6)
         p_int_given_q = r_qs / max(r_qs + r_qq, 1e-6)
 
-        if self.mode == "eval_deterministic":
-            if bool(self.cfg.get("require_unoccluded_target", False)):
-                clean_grps = [
-                    g for g in self._eval_speaker_order
-                    if any(
-                        self.clean_pool[ci].real_occlusion_type_25hz is None
-                        or int(np.sum(self.clean_pool[ci].real_occlusion_type_25hz > 0)) == 0
-                        for ci in self.by_speaker[g]
-                    )
+        full_ta_prob = float(self.cfg.get("full_ta_episode_prob", 0.0))
+        is_full_ta = bool(full_ta_prob > 0.0 and rng.random() < full_ta_prob)
+        active_budget = 0 if is_full_ta else max(25, int(round(total_frames * p_tar_duty)))
+
+        req_unocc = bool(self.cfg.get("require_unoccluded_target", False))
+        prefer_no_rep = bool(self.cfg.get("prefer_non_repeating_targets", True))
+        min_uniq_ratio = float(self.cfg.get("min_target_unique_ratio", 0.85))
+
+        def _eligible_clips(g: str) -> list[int]:
+            cis = self.by_speaker[g]
+            if req_unocc:
+                u = [
+                    ci for ci in cis
+                    if self.clean_pool[ci].real_occlusion_type_25hz is None
+                    or int(np.sum(self.clean_pool[ci].real_occlusion_type_25hz > 0)) == 0
                 ]
-                cand_order = clean_grps if clean_grps else self._eval_speaker_order
+                return u
+            return cis
+
+        def _unique_frames_for(g: str) -> int:
+            return sum(int(self.clean_pool[ci].face_rgb.shape[0]) for ci in _eligible_clips(g))
+
+        # Select target speaker: prioritize multi-utterance / sufficient-unique-speech speakers so episodes
+        # NEVER mechanically loop the same sentence! Single-clip short speakers still serve as interferers & A2 silence!
+        base_order = list(self._eval_speaker_order if self.mode == "eval_deterministic" else self.speaker_groups)
+        cand_groups = [g for g in base_order if len(_eligible_clips(g)) > 0] or list(base_order)
+        if prefer_no_rep and (not is_full_ta):
+            need_uniq_f = int(round(active_budget * min_uniq_ratio))
+            rich_full = [g for g in cand_groups if _unique_frames_for(g) >= need_uniq_f]
+            if rich_full:
+                cand_groups = rich_full
             else:
-                cand_order = self._eval_speaker_order
-            tar_grp = cand_order[int(index) % len(cand_order)]
+                rich_multi = [g for g in cand_groups if len(_eligible_clips(g)) >= 2]
+                if rich_multi:
+                    cand_groups = rich_multi
+
+        if self.mode == "eval_deterministic":
+            tar_grp = cand_groups[int(index) % len(cand_groups)]
         else:
-            tar_grp = self.speaker_groups[int(rng.choice(len(self.speaker_groups), p=self._speaker_sample_probs))]
-        tar_indices = list(self.by_speaker[tar_grp])
-        if bool(self.cfg.get("require_unoccluded_target", False)):
-            unocc_ti = [
-                ci for ci in tar_indices
-                if self.clean_pool[ci].real_occlusion_type_25hz is None
-                or int(np.sum(self.clean_pool[ci].real_occlusion_type_25hz > 0)) == 0
-            ]
-            if unocc_ti:
-                tar_indices = unocc_ti
+            cw = np.array([math.sqrt(max(1.0, float(_unique_frames_for(g)))) for g in cand_groups], dtype=np.float64)
+            cw /= float(np.sum(cw))
+            tar_grp = cand_groups[int(rng.choice(len(cand_groups), p=cw))]
+
+        tar_indices = list(_eligible_clips(tar_grp)) or list(self.by_speaker[tar_grp])
         anchor_item = self.clean_pool[tar_indices[0]]
         H, W = anchor_item.face_rgb.shape[1:3]
 
-        # No-replacement shuffled clip deck per speaker (eliminates consecutive identical-clip repeats!)
+        # Per-clip sequential consumption cursor + non-repeating shuffled deck:
+        #   - Each utterance is consumed sequentially without ever rewinding to frame 0;
+        #   - Only wraps around if ALL unique utterances of `tar_grp` are 100% exhausted!
         def _make_deck(indices: list[int]) -> list[int]:
             return [indices[int(k)] for k in rng.permutation(len(indices))]
 
         tar_deck = _make_deck(tar_indices)
-        tar_deck_pos = 0
+        tar_clip_cursor: dict[int, int] = {ci: 0 for ci in tar_indices}
+        tar_clip_used_count: dict[int, int] = {ci: 0 for ci in tar_indices}
         last_tar_ci = -1
+        target_repeated_clips = 0
 
-        def _next_tar_item() -> CleanSpeechClipItem:
-            nonlocal tar_deck, tar_deck_pos, last_tar_ci
-            if tar_deck_pos >= len(tar_deck):
+        def _next_tar_slice() -> tuple[int, CleanSpeechClipItem, int]:
+            nonlocal tar_deck, last_tar_ci, target_repeated_clips
+            # 1. Prefer an untouched or unexhausted clip (different from last turn when possible)
+            avail = [
+                ci for ci in tar_deck
+                if (int(self.clean_pool[ci].face_rgb.shape[0]) - tar_clip_cursor[ci]) >= 12
+            ]
+            if not avail:
+                # All unique speech of this speaker has been consumed -> wrap deck & count repeat
+                target_repeated_clips += 1
                 tar_deck = _make_deck(tar_indices)
-                if len(tar_deck) > 1 and tar_deck[0] == last_tar_ci:
-                    tar_deck[0], tar_deck[-1] = tar_deck[-1], tar_deck[0]
-                tar_deck_pos = 0
-            ci = tar_deck[tar_deck_pos]
-            tar_deck_pos += 1
+                for ci in tar_indices:
+                    tar_clip_cursor[ci] = 0
+                avail = list(tar_deck)
+            # Prefer a brand-new untouched utterance first, and avoid back-to-back same clip
+            untouched = [ci for ci in avail if tar_clip_cursor[ci] == 0 and ci != last_tar_ci]
+            if untouched:
+                ci = untouched[0]
+            else:
+                non_repeat = [ci for ci in avail if ci != last_tar_ci]
+                ci = non_repeat[0] if non_repeat else avail[0]
+            pos = tar_clip_cursor[ci]
             last_tar_ci = ci
-            return self.clean_pool[ci]
+            return ci, self.clean_pool[ci], pos
 
         target_dry = np.zeros(total_samples, dtype=np.float32)
         target_video = np.zeros((total_frames, H, W, 3), dtype=np.uint8)
@@ -753,11 +789,7 @@ class LongFormAVTSEDataset(Dataset):
         hard_neg_prob = float(self.cfg.get("qs_hard_lip_motion_prob", 0.20))
         fade_ms = float(self.cfg.get("crossfade_ms", 20.0))
 
-        full_ta_prob = float(self.cfg.get("full_ta_episode_prob", 0.0))
-        is_full_ta = bool(full_ta_prob > 0.0 and rng.random() < full_ta_prob)
-
         if not is_full_ta:
-            active_budget = max(25, int(round(total_frames * p_tar_duty)))
             quiet_budget = max(0, total_frames - active_budget)
             active_used = 0
             quiet_used = 0
@@ -767,55 +799,57 @@ class LongFormAVTSEDataset(Dataset):
             while cursor_f < total_frames:
                 rem_f = total_frames - cursor_f
                 if is_speaking_turn and active_used < active_budget:
-                    item = _next_tar_item()
+                    ci, item, clip_pos = _next_tar_slice()
                     if item.face_rgb.shape[1:3] != (H, W):
-                        # Resize gracefully if heterogeneous corpus resolutions share a speaker cluster
                         clip_vid = np.stack(
                             [cv2.resize(fr, (W, H), interpolation=cv2.INTER_LINEAR) for fr in item.face_rgb], axis=0
                         )
                     else:
                         clip_vid = item.face_rgb
+                    rem_in_clip = int(clip_vid.shape[0]) - clip_pos
                     rem_act_b = max(12, active_budget - active_used)
-                    raw_seg = min(rem_f, clip_vid.shape[0], rem_act_b)
-                    # Snap truncated turn ends to lowest-RMS speech valley (eliminates mid-syllable hard chops!)
+                    raw_seg = min(rem_f, rem_in_clip, rem_act_b)
+                    sub_audio = item.clean_audio_16k[clip_pos * spf : (clip_pos + rem_in_clip) * spf]
                     seg_f = _snap_turn_end_to_energy_valley(
-                        item.clean_audio_16k, raw_seg, clip_total_frames=clip_vid.shape[0], spf=spf, min_frames=12
+                        sub_audio, raw_seg, clip_total_frames=rem_in_clip, spf=spf, min_frames=12
                     )
                     if seg_f < 8:
+                        tar_clip_cursor[ci] = int(clip_vid.shape[0])
                         is_speaking_turn = False
                         continue
-                    target_video[cursor_f : cursor_f + seg_f] = clip_vid[:seg_f]
+                    tar_clip_cursor[ci] = clip_pos + seg_f
+                    tar_clip_used_count[ci] += 1
+                    target_video[cursor_f : cursor_f + seg_f] = clip_vid[clip_pos : clip_pos + seg_f]
                     s_wav = apply_half_hann_fade(
-                        item.clean_audio_16k[: seg_f * spf], fade_ms=fade_ms, sr=16000
+                        sub_audio[: seg_f * spf], fade_ms=fade_ms, sr=16000
                     )
                     target_dry[cursor_f * spf : (cursor_f + seg_f) * spf] = s_wav
-                    # Honor real internal breathing pauses (>0.32s STATE_B_STATIC) if present in frame_states
                     turn_pv = np.ones(seg_f, dtype=np.float32)
-                    if item.frame_states is not None and len(item.frame_states) >= seg_f:
-                        for p0, p1 in _iter_true_runs(np.asarray(item.frame_states[:seg_f], dtype=np.int32) == 3):
+                    if item.frame_states is not None and len(item.frame_states) >= clip_pos + seg_f:
+                        sub_st = np.asarray(item.frame_states[clip_pos : clip_pos + seg_f], dtype=np.int32)
+                        for p0, p1 in _iter_true_runs(sub_st == 3):
                             if (p1 - p0) >= 8:
                                 turn_pv[p0:p1] = 0.0
                     target_pvad[cursor_f : cursor_f + seg_f] = turn_pv
                     used_tar_clips.append(item.clip_id)
                     if item.brouhaha_c50_db is not None and math.isfinite(float(item.brouhaha_c50_db)):
                         turn_c50s.append(float(item.brouhaha_c50_db))
-                    if item.real_occlusion_type_25hz is not None and len(item.real_occlusion_type_25hz) >= seg_f:
-                        rt = np.asarray(item.real_occlusion_type_25hz[:seg_f], dtype=np.int64)
+                    if item.real_occlusion_type_25hz is not None and len(item.real_occlusion_type_25hz) >= clip_pos + seg_f:
+                        rt = np.asarray(item.real_occlusion_type_25hz[clip_pos : clip_pos + seg_f], dtype=np.int64)
                         occ_type_25hz[cursor_f : cursor_f + seg_f] = rt
                         occ_src_25hz[cursor_f : cursor_f + seg_f] = np.where(rt > 0, OCCLUSION_SOURCE_REAL, 0)
                         if (
                             item.real_occlusion_severity_25hz is not None
-                            and len(item.real_occlusion_severity_25hz) >= seg_f
+                            and len(item.real_occlusion_severity_25hz) >= clip_pos + seg_f
                         ):
-                            occ_sev_25hz[cursor_f : cursor_f + seg_f] = item.real_occlusion_severity_25hz[:seg_f]
+                            occ_sev_25hz[cursor_f : cursor_f + seg_f] = item.real_occlusion_severity_25hz[
+                                clip_pos : clip_pos + seg_f
+                            ]
                     cursor_f += seg_f
                     active_used += seg_f
-                    # Always insert a quiet gap between speaking turns while quiet budget remains
-                    # (eliminates back-to-back zero-gap identical-clip loops!)
                     if quiet_used < quiet_budget:
                         is_speaking_turn = False
                     elif len(tar_indices) == 1 and rem_f > seg_f + 16:
-                        # Single-clip speaker: insert brief 0.5-1.0s listening breath instead of back-to-back looping!
                         is_speaking_turn = False
                     else:
                         is_speaking_turn = active_used < active_budget
@@ -1174,6 +1208,8 @@ class LongFormAVTSEDataset(Dataset):
             "est_rt60_s": torch.tensor(float(est_rt60), dtype=torch.float32),
             "has_bgm": torch.tensor(bool(noise_meta.get("has_bgm", False)), dtype=torch.bool),
             "n_interferers": torch.tensor(int(n_interf), dtype=torch.long),
+            "target_unique_clips_used": torch.tensor(len(set(used_tar_clips)), dtype=torch.long),
+            "target_repeated_clips": torch.tensor(int(target_repeated_clips), dtype=torch.long),
         }
 
 

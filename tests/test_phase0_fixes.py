@@ -579,3 +579,47 @@ def test_audit_fixes_rir_noise_floor_rt60_beard_occ_and_ffmpeg_mp4_sync(tmp_path
     assert sync_rep["lag_ms"] is not None and abs(float(sync_rep["lag_ms"])) <= 5.0, f"Bad MP4 lag: {sync_rep}"
 
 
+def test_audit_fixes_zero_sentence_repetition_with_multi_utterance_speakers() -> None:
+    rng = np.random.default_rng(808)
+    # 2 rich multi-utterance speakers (each 5 distinct 2.4s clips = 12s unique speech) + 2 short 1-clip interferer speakers
+    pool: list[CleanSpeechClipItem] = []
+    for spk in ("rich_A", "rich_B"):
+        for u_i in range(5):
+            pool.append(
+                CleanSpeechClipItem(
+                    f"{spk}_u{u_i}",
+                    spk,
+                    rng.integers(50, 200, size=(60, 112, 112, 3), dtype=np.uint8),
+                    (rng.standard_normal(60 * 640) * 0.12).astype(np.float32),
+                )
+            )
+    for spk in ("short_C", "short_D"):
+        pool.append(
+            CleanSpeechClipItem(
+                f"{spk}_u0",
+                spk,
+                rng.integers(50, 200, size=(35, 112, 112, 3), dtype=np.uint8),
+                (rng.standard_normal(35 * 640) * 0.12).astype(np.float32),
+            )
+        )
+    ds = LongFormAVTSEDataset(
+        pool,
+        mix_cfg={
+            "prefer_non_repeating_targets": True,
+            "av_jitter_prob": 0.0,
+            "piecewise_freeze_prob": 0.0,
+            "post_lock_occlusion_prob": 0.0,
+            "rir": {"enabled": False},
+        },
+        epoch_length=6,
+        fixed_duration_s=16.0,
+        seed=909,
+        mode="eval_deterministic",
+    )
+    for k in range(6):
+        ep = ds[k]
+        assert int(ep["target_repeated_clips"].item()) == 0
+        assert int(ep["target_unique_clips_used"].item()) >= 3
+
+
+

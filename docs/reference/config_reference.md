@@ -88,6 +88,6 @@
 | `dynamic_mixing.full_ta_episode_prob` | `0.10` | 整段 0% 目标发声（100% TA）纯静音压测序列生成概率 |
 | `dynamic_mixing.interferer_count_probs` | `[0.10, 0.65, 0.20, 0.05]` | `0 / 1 / 2 / 3` 路干扰说话人采样概率 |
 | `dynamic_mixing.{sir_db_range, snr_db_range}` | `[-10.0, 15.0]` / `[-5.0, 20.0]` | 干信比与信噪比随机范围（dB） |
-| `dynamic_mixing.{qs_hard_lip_motion_prob, av_jitter_prob, av_jitter_max_frames, piecewise_freeze_prob, post_lock_occlusion_prob, video_degradation_prob}` | `0.20, 0.20, 2, 0.05, 0.65, 0.15` | 仅限 QS 硬负例唇动、音画微失步、锁定后短冻帧（显式标遮挡）、锁定后遮挡与视频退化概率 |
+| `dynamic_mixing.{qs_hard_lip_motion_prob, av_jitter_prob, av_jitter_max_frames, piecewise_freeze_prob, post_lock_occlusion_prob, video_degradation_prob, prefer_non_repeating_targets, min_target_unique_ratio}` | `0.20, 0.20, 2, 0.05, 0.65, 0.15, true, 0.85` | 仅限 QS 硬负例唇动、音画微失步、锁定后短冻帧、锁定后遮挡、视频退化、以及长序列优先选多句非重复主角策略 |
 | `dynamic_mixing.rir.{enabled, reverb_target_policy, reverb_tail_collar_sec, rt60_range_s, early_reflection_ms, natural_reverb_c50_guard_db}` | `true, "preserve_full", 0.24, [0.15, 0.70], 50.0, 15.0` | 同室 RIR 开关、统一保留自然混响策略、停口余音领、RT60 范围、早期反射参考与防双重混响 C50 门槛 |
 | `loss.{stft_weight, stft_compress_exp, silent_weight, silent_soft_floor, pvad_bce_weight, eps}` | `0.5, 0.3, 0.05, 0.00031622776, 0.20, 1.0e-8` | `SilenceAwareAVTSELoss` 各子项权重、0.3 次幂压缩与 `-35 dB` 软地板 |

@@ -287,6 +287,8 @@ def build_frozen_longform_benchmark(
                     "QS": round(float(np.mean(reg == 3)), 4),
                 },
                 "hard_neg_frames": int(np.sum(hn_np)),
+                "target_unique_clips_used": int(ep["target_unique_clips_used"].item()) if "target_unique_clips_used" in ep else 0,
+                "target_repeated_clips": int(ep["target_repeated_clips"].item()) if "target_repeated_clips" in ep else 0,
                 "occ_total_frames": int(np.sum(occ_t > 0)),
                 "occ_active_speech_frames": int(np.sum((occ_t > 0) & (pvad_np > 0.5))),
                 "max_occlusion_sec": round(float(occ_el.max()), 3) if occ_el.size > 0 else 0.0,
