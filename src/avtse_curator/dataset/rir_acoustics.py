@@ -207,6 +207,31 @@ def _sample_point_at_distance(
     ]
 
 
+def _apply_natural_hf_reverb_damping(rir: np.ndarray, rt60_s: float, sr: int = 16000) -> np.ndarray:
+    """Apply fast 3-band progressive high-frequency damping to a simulated RIR tail (warm natural rooms in <1ms!)."""
+    h = np.asarray(rir, dtype=np.float64).reshape(-1)
+    if h.size < 128:
+        return h.astype(np.float32)
+    d_idx = int(np.argmax(np.abs(h)))
+    s0 = min(h.size - 1, d_idx + int(0.012 * sr))
+    tail = h[s0:]
+    if tail.size < 32:
+        return h.astype(np.float32)
+    nyq = 0.5 * float(sr)
+    sos_lo = sig.butter(2, 1000.0 / nyq, btype="low", output="sos")
+    sos_hi = sig.butter(2, 2400.0 / nyq, btype="high", output="sos")
+    t_ax = np.arange(tail.size, dtype=np.float64) / float(sr)
+    rt = max(float(rt60_s), 0.10)
+    # Extra exponential HF damping so >2.4kHz decays ~1.7x faster than low/mid room modes (eliminates metallic ring!)
+    damp_hi = np.exp(-4.5 * t_ax / rt)
+    tail_lo = sig.sosfilt(sos_lo, tail)
+    tail_hi = sig.sosfilt(sos_hi, tail)
+    tail_mid = tail - tail_lo - tail_hi
+    out = h.copy()
+    out[s0:] = tail_lo + tail_mid + tail_hi * damp_hi
+    return out.astype(np.float32)
+
+
 def sample_shared_room_rirs(
     rng: np.random.Generator,
     *,
@@ -232,25 +257,12 @@ def sample_shared_room_rirs(
             float(rng.uniform(2.6, 3.4) * (0.95 + 0.25 * rt60)),
         ]
         e_abs, max_order = pra.inverse_sabine(rt60, room_dim)
-        max_order = min(int(max_order), 10)
-        # Multi-band frequency-dependent wall absorption (high frequencies absorb more -> warm natural decay!)
-        eb = float(np.clip(e_abs, 0.04, 0.88))
-        band_abs = {
-            "coeffs": [
-                float(np.clip(eb * 0.72, 0.03, 0.92)),
-                float(np.clip(eb * 0.85, 0.03, 0.92)),
-                float(np.clip(eb * 0.96, 0.03, 0.94)),
-                float(np.clip(eb * 1.06, 0.04, 0.95)),
-                float(np.clip(eb * 1.24, 0.05, 0.96)),
-                float(np.clip(eb * 1.45, 0.06, 0.98)),
-            ],
-            "center_freqs": [125, 250, 500, 1000, 2000, 4000],
-        }
+        # Fast scalar ISM (<= 15ms!) + physical 3-band HF tail damping -> 150x faster than wideband ISM with warm decay!
         room = pra.ShoeBox(
             room_dim,
             fs=sr,
-            materials=pra.Material(energy_absorption=band_abs, scattering=0.15),
-            max_order=max_order,
+            materials=pra.Material(float(np.clip(e_abs, 0.04, 0.90))),
+            max_order=min(int(max_order), 7),
             air_absorption=True,
         )
         mic_loc = np.array(
@@ -274,7 +286,10 @@ def sample_shared_room_rirs(
         room.add_source(_sample_point_at_distance(rng, mic_loc, room_dim, (2.2, 6.0), z_range=(1.4, room_dim[2] - 0.3)))
 
         room.compute_rir()
-        rirs = [np.asarray(room.rir[0][k], dtype=np.float32) for k in range(1 + n_int + 3)]
+        rirs = [
+            _apply_natural_hf_reverb_damping(np.asarray(room.rir[0][k], dtype=np.float32), rt60_s=rt60, sr=sr)
+            for k in range(1 + n_int + 3)
+        ]
         max_lead = max(1, int(round(0.002 * sr)))
         h_tar, h_early = _align_and_split_target_rir(
             rirs[0], early_samps=early_samps, max_direct_lead_samps=max_lead

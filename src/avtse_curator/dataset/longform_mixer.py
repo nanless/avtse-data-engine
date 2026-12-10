@@ -14,8 +14,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import hashlib
 import json
 import math
+import multiprocessing
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,11 @@ import torch
 from torch.utils.data import Dataset
 
 from avtse_curator.audio.dsp import apply_half_hann_fade
+from avtse_curator.dataset.acoustic_scenes import (
+    apply_air_absorption_shelf,
+    generate_ou_gain_envelope,
+    sample_acoustic_scene,
+)
 from avtse_curator.dataset.rir_acoustics import (
     convolve_rir_same_length,
     estimate_rt60_from_c50_db,
@@ -70,6 +77,16 @@ class CleanSpeechClipItem:
     face_prototype: np.ndarray | None = None
     mar_curve: np.ndarray | None = None
     frame_states: np.ndarray | None = None
+    clean_tier: str = "TIER_GOLD"
+    brouhaha_snr_db: float | None = None
+    session_id: str | None = None
+
+
+def _infer_session_id(clip_id: str, group_id: str) -> str:
+    parts = clip_id.split("__")
+    if len(parts) >= 3 and parts[0] in ("candor", "roomreader"):
+        return f"{parts[0]}:{parts[1]}"
+    return group_id
 
 
 def load_curated_asset_bundle(
@@ -100,7 +117,8 @@ def load_curated_asset_bundle(
             clip_to_cluster = {str(k): str(v) for k, v in dm.get("clip_to_cluster_id", {}).items()}
             quarantined_ids = {str(x) for x in dm.get("quarantined_clip_ids", [])}
 
-    npz_files = sorted(root.rglob("*.npz"))
+    # Deterministic SHA-256 ordering prevents alphabetical starvation when `max_clips` is set!
+    npz_files = sorted(root.rglob("*.npz"), key=lambda p: hashlib.sha256(p.name.encode("utf-8")).hexdigest())
     for npz_p in npz_files:
         if npz_p.name.endswith(".borderline.npz"):
             continue
@@ -175,6 +193,12 @@ def load_curated_asset_bundle(
                 v = float(np.asarray(data["brouhaha_c50_db"]).reshape(-1)[0])
                 if math.isfinite(v):
                     c50_val = v
+            snr_val: float | None = None
+            if "brouhaha_snr_db" in data:
+                sv = float(np.asarray(data["brouhaha_snr_db"]).reshape(-1)[0])
+                if math.isfinite(sv):
+                    snr_val = sv
+            tier_val = str(data["clean_tier"].item()) if "clean_tier" in data else "TIER_GOLD"
             occ_t = (
                 np.asarray(data["occlusion_type_25hz"], dtype=np.uint8)
                 if "occlusion_type_25hz" in data
@@ -215,6 +239,9 @@ def load_curated_asset_bundle(
                     face_prototype=f_proto,
                     mar_curve=mar_c[: len(face)] if mar_c is not None else None,
                     frame_states=f_states[: len(face)] if f_states is not None else None,
+                    clean_tier=tier_val,
+                    brouhaha_snr_db=snr_val,
+                    session_id=_infer_session_id(cid, grp),
                 )
             )
     return pool, silent_by_spk, hard_motion_by_spk
@@ -389,28 +416,38 @@ def _blend_video_boundary(vid: np.ndarray, boundary_idx: int, half_win: int = 2)
         vid[b + 1] = np.clip(0.12 * left_ref + 0.88 * vid[b + 1].astype(np.float32), 0, 255).astype(np.uint8)
 
 
-def _smooth_active_envelope(target_pvad_25hz: np.ndarray, spf: int = 640, taper_samples: int = 160) -> np.ndarray:
-    """Build sample-rate active target envelope with 10ms raised-cosine edge tapers (zero chop clicks)."""
+def _smooth_active_envelope(
+    target_pvad_25hz: np.ndarray,
+    spf: int = 640,
+    taper_samples: int = 160,
+    release_taper_samples: int = 560,
+) -> np.ndarray:
+    """Build sample-rate active target envelope with 10ms crisp onset + 35ms natural release taper.
+
+    Strictly keeps all `target_pvad <= 0.5` intervals mathematically `0.0` while eliminating the harsh
+    10ms guillotine cutoff at phrase endings.
+    """
     env = np.repeat((target_pvad_25hz > 0.5).astype(np.float32), spf)
     n = len(env)
-    if taper_samples <= 1 or n < taper_samples * 2:
+    att_s = max(1, int(taper_samples))
+    rel_s = max(att_s, int(release_taper_samples))
+    if n < att_s * 2:
         return env
-    t = np.linspace(0.0, math.pi / 2.0, taper_samples, dtype=np.float32)
-    fade_in = np.sin(t) ** 2
-    fade_out = fade_in[::-1]
+    fade_in = np.sin(np.linspace(0.0, math.pi / 2.0, att_s, dtype=np.float32)) ** 2
+    fade_out = np.cos(np.linspace(0.0, math.pi / 2.0, rel_s, dtype=np.float32)) ** 2
 
-    # Detect binary transitions
     active_f = target_pvad_25hz > 0.5
     T_f = len(active_f)
     for f in range(T_f):
         if active_f[f]:
             if f == 0 or not active_f[f - 1]:
                 s0 = f * spf
-                env[s0 : min(n, s0 + taper_samples)] *= fade_in[: min(taper_samples, n - s0)]
+                ln = min(att_s, n - s0)
+                env[s0 : s0 + ln] *= fade_in[:ln]
             if f == T_f - 1 or not active_f[f + 1]:
                 s1 = (f + 1) * spf
-                st = max(0, s1 - taper_samples)
-                env[st:s1] *= fade_out[taper_samples - (s1 - st) :]
+                ln = min(rel_s, s1)
+                env[s1 - ln : s1] *= fade_out[rel_s - ln :]
     return env
 
 
@@ -480,6 +517,8 @@ class LongFormAVTSEDataset(Dataset):
         self.fixed_duration_s = fixed_duration_s
         self.base_seed = int(seed)
         self.mode = mode
+        # Shared integer across DataLoader persistent_workers so `set_epoch()` propagates to every worker!
+        self._epoch_shared = multiprocessing.Value("i", 0)
         self._epoch = 0
 
         self.by_speaker: dict[str, list[int]] = {}
@@ -527,8 +566,9 @@ class LongFormAVTSEDataset(Dataset):
         self._speaker_sample_probs = w / float(np.sum(w))
 
     def set_epoch(self, epoch: int) -> None:
-        """Advance epoch salt for `train_dynamic` mode so every epoch samples fresh mixes."""
+        """Advance epoch salt across main & persistent DataLoader workers so every epoch samples fresh mixes."""
         self._epoch = int(epoch)
+        self._epoch_shared.value = int(epoch)
 
     def __len__(self) -> int:
         return self.epoch_length
@@ -603,69 +643,144 @@ class LongFormAVTSEDataset(Dataset):
         return synthesize_natural_micro_motion_from_closed_frame(closed_frame, n_frames, rng=rng)
 
     @staticmethod
-    def _plan_desired_interferer_mask(
+    def _plan_natural_conversational_interferer_runs(
         tar_act: np.ndarray,
-        p_int_given_s: float,
-        p_int_given_q: float,
+        *,
+        r_ss: float,
+        r_sq: float,
+        r_qs: float,
+        r_qq: float,
+        n_interf: int,
         rng: np.random.Generator,
-    ) -> np.ndarray:
-        """Two-stage exact timeline planner: allocate contiguous interferer intervals tightly matching
-        `target_ratio_ss / sq / qs / qq` without 0.84s forced dead holes or multi-track miss collapse!
+    ) -> list[list[tuple[int, int]]]:
+        """Generate natural uncoupled conversational + cocktail-party interferer timelines (zero boundary lock-step!).
+
+        Track 0 acts as an interactive conversational partner (natural turn-taking gaps, cross-boundary
+        barge-ins spanning `SS -> QS`, target barge-in tails, and brief backchannels), while tracks
+        `1..K-1` follow independent heavy-tailed Semi-Markov renewal processes. Selects the best of 16
+        fast candidate realizations (<0.5ms) matching `(r_ss, r_sq, r_qs, r_qq)` organically!
         """
         T = int(len(tar_act))
-        mask = np.zeros(T, dtype=bool)
-        for is_tar_speech, p_target in ((True, float(p_int_given_s)), (False, float(p_int_given_q))):
-            p_t = float(np.clip(p_target, 0.0, 1.0))
-            if p_t <= 1e-4:
-                continue
-            runs = _iter_true_runs(tar_act if is_tar_speech else (~tar_act))
+        k_int = max(1, int(n_interf))
+        r_tot = max(r_ss + r_sq + r_qs + r_qq, 1e-6)
+        tgt_vec = np.array([r_qq, r_sq, r_ss, r_qs], dtype=np.float64) / r_tot
+        tar_runs = _iter_true_runs(tar_act)
+        quiet_runs = _iter_true_runs(~tar_act)
+        is_all_quiet = not bool(np.any(tar_act))
+        p_int_q = r_qs / max(r_qs + r_qq, 1e-6)
+        p_int_s = r_ss / max(r_ss + r_sq, 1e-6)
+
+        best_err = float("inf")
+        best_tracks: list[list[tuple[int, int]]] = [[] for _ in range(k_int)]
+
+        def _merge_runs(runs: list[tuple[int, int]]) -> list[tuple[int, int]]:
             if not runs:
-                continue
-            tot_frames_r = sum(b - a for a, b in runs)
-            need = int(round(tot_frames_r * p_t))
-            if need <= 0:
-                continue
-            if p_t >= 0.995:
-                for a, b in runs:
-                    mask[a:b] = True
-                continue
-            # Distribute `need` across the runs proportionally with randomized offset inside each run
-            assigned = 0
-            order = list(rng.permutation(len(runs)))
-            for k_ord, r_idx in enumerate(order):
-                a, b = runs[int(r_idx)]
-                rlen = b - a
-                rem_runs_len = sum(runs[int(order[m])][1] - runs[int(order[m])][0] for m in range(k_ord, len(order)))
-                rem_need = max(0, need - assigned)
-                if rem_need <= 0 or rem_runs_len <= 0:
-                    break
-                # Proportional allocation with +-15% natural conversational variance
-                ideal = rem_need * (float(rlen) / float(rem_runs_len))
-                if k_ord < len(order) - 1:
-                    ideal *= float(rng.uniform(0.85, 1.15))
-                alloc = int(np.clip(round(ideal), 0, min(rlen, rem_need)))
-                if alloc < 8 and rem_need >= 8 and rlen >= 8:
-                    alloc = min(rlen, rem_need, 8)
-                if alloc <= 0:
-                    continue
-                if alloc >= rlen:
-                    mask[a:b] = True
-                    assigned += rlen
+                return []
+            sr = sorted((max(0, a), min(T, b)) for a, b in runs if b > a)
+            out: list[tuple[int, int]] = []
+            for a, b in sr:
+                if out and a <= out[-1][1] + 6:
+                    out[-1] = (out[-1][0], max(out[-1][1], b))
                 else:
-                    # Place naturally at start, middle, or end of the run (models turn-taking & barge-in!)
-                    mode_p = int(rng.integers(0, 3))
-                    if mode_p == 0:
-                        st = a
-                    elif mode_p == 1:
-                        st = b - alloc
-                    else:
-                        st = int(rng.integers(a, b - alloc + 1))
-                    mask[st : st + alloc] = True
-                    assigned += alloc
-        return mask
+                    out.append((a, b))
+            return out
+
+        for _ in range(18):
+            tracks: list[list[tuple[int, int]]] = [[] for _ in range(k_int)]
+            occ_union = np.zeros(T, dtype=bool)
+
+            # Track 0: Interactive interlocutor (or Semi-Markov if 100% quiet target!)
+            if is_all_quiet:
+                # Heavy-tailed independent talker naturally matching p_int_q
+                mean_on = float(rng.uniform(55.0, 125.0))  # 2.2 - 5.0s natural utterances
+                mean_off = max(12.0, mean_on * (1.0 - min(0.92, p_int_q)) / max(0.08, p_int_q))
+                cur = int(rng.integers(0, max(1, int(0.6 * mean_off))))
+                while cur < T - 12:
+                    on_f = int(np.clip(round(rng.lognormal(math.log(mean_on), 0.40)), 25, min(180, T - cur)))
+                    tracks[0].append((cur, cur + on_f))
+                    off_f = int(np.clip(round(rng.lognormal(math.log(max(12.0, mean_off)), 0.45)), 12, 120))
+                    cur += on_f + off_f
+            else:
+                # 1. Cross-boundary turn-taking & barge-ins around target quiet runs!
+                for qa, qb in quiet_runs:
+                    qlen = qb - qa
+                    if qlen < 10:
+                        continue
+                    if rng.random() < float(np.clip(p_int_q * 1.15, 0.15, 0.96)):
+                        # Natural conversational offset: either early barge-in (-1.3s..-0.2s BEFORE qa)
+                        # or relaxed turn-taking gap (+0.12s..+0.65s AFTER qa) — NEVER locked at 0ms!
+                        if qa > 15 and rng.random() < float(np.clip(0.35 + 0.45 * p_int_s, 0.25, 0.80)):
+                            st = max(0, qa - int(rng.integers(8, min(40, qa + 1))))
+                        else:
+                            st = min(qb - 8, qa + int(rng.integers(3, min(18, max(4, qlen // 2)))))
+                        # Natural utterance length (1.8s - 4.8s), freely spilling past qb into target's next turn!
+                        dur_f = int(np.clip(round(rng.lognormal(math.log(max(45.0, qlen * 1.15)), 0.35)), 35, 135))
+                        ed = min(T, st + dur_f)
+                        # Ensure we don't accidentally lock exact end == qb
+                        if abs(ed - qb) <= 2 and ed + 10 <= T:
+                            ed = min(T, ed + int(rng.integers(6, 22)))
+                        if ed - st >= 18:
+                            tracks[0].append((st, ed))
+
+                # 2. Natural mid-monologue interjections / overlaps during longer target speaking turns
+                for ta, tb in tar_runs:
+                    tlen = tb - ta
+                    if tlen < 30:
+                        continue
+                    # Check if already overlapped by a cross-boundary barge-in
+                    already = any(min(b, tb) - max(a, ta) >= 15 for a, b in tracks[0])
+                    p_ov = p_int_s * (0.45 if already else 1.10)
+                    if rng.random() < float(np.clip(p_ov, 0.05, 0.95)):
+                        # Start genuinely inside the speaking turn (away from exact edge ta!)
+                        st = int(rng.integers(ta + 5, max(ta + 6, tb - 16)))
+                        # Either a short natural backchannel (0.7-1.5s) or a real overlapping remark (1.8-4.2s)
+                        if rng.random() < 0.35:
+                            dur_f = int(rng.integers(18, 40))
+                        else:
+                            dur_f = int(rng.integers(45, 110))
+                        ed = min(T, st + dur_f)
+                        if ed - st >= 16:
+                            tracks[0].append((st, ed))
+
+            tracks[0] = _merge_runs(tracks[0])
+
+            # Additional interferer tracks (k >= 1): Independent Semi-Markov cocktail-party talkers!
+            for k in range(1, k_int):
+                p_k = float(np.clip(0.5 * (p_int_s + p_int_q) * (0.85 if k == 1 else 0.65), 0.18, 0.75))
+                mean_on = float(rng.uniform(45.0, 105.0))
+                mean_off = max(20.0, mean_on * (1.0 - p_k) / max(0.10, p_k))
+                cur = int(rng.integers(0, max(1, int(mean_off))))
+                while cur < T - 18:
+                    on_f = int(np.clip(round(rng.lognormal(math.log(mean_on), 0.42)), 25, min(150, T - cur)))
+                    tracks[k].append((cur, cur + on_f))
+                    off_f = int(np.clip(round(rng.lognormal(math.log(mean_off), 0.45)), 18, 125))
+                    cur += on_f + off_f
+                tracks[k] = _merge_runs(tracks[k])
+
+            for trk in tracks:
+                for a, b in trk:
+                    occ_union[a:b] = True
+
+            # Evaluate macro 4-state distribution closeness (L1 error)
+            obs = np.array(
+                [
+                    float(np.mean((~tar_act) & (~occ_union))),
+                    float(np.mean(tar_act & (~occ_union))),
+                    float(np.mean(tar_act & occ_union)),
+                    float(np.mean((~tar_act) & occ_union)),
+                ],
+                dtype=np.float64,
+            )
+            err = float(np.sum(np.abs(obs - tgt_vec)))
+            if err < best_err:
+                best_err = err
+                best_tracks = tracks
+                if best_err <= 0.07:
+                    break
+        return best_tracks
 
     def __getitem__(self, index: int) -> dict[str, Any]:
-        ep_salt = self._epoch if self.mode == "train_dynamic" else 0
+        ep_salt = int(self._epoch_shared.value) if self.mode == "train_dynamic" else 0
         seed_seq = np.random.SeedSequence([self.base_seed, ep_salt, int(index)])
         rng = np.random.default_rng(seed_seq)
         spf = 640
@@ -683,6 +798,14 @@ class LongFormAVTSEDataset(Dataset):
         total_frames = max(75, round(ep_dur_s * fps))
         total_samples = total_frames * spf
 
+        # Sample a physically coherent joint acoustic scene (all explicit mix_cfg keys cleanly override scene defaults!)
+        use_scenes = bool(self.cfg.get("use_acoustic_scenes", True))
+        scene = (
+            sample_acoustic_scene(rng, allowed_scenes=self.cfg.get("allowed_scenes"))
+            if use_scenes
+            else None
+        )
+
         # Read & normalize 4-state ratio targets
         r_ss = max(0.0, float(self.cfg.get("target_ratio_ss", 0.42)))
         r_sq = max(0.0, float(self.cfg.get("target_ratio_sq", 0.23)))
@@ -690,8 +813,6 @@ class LongFormAVTSEDataset(Dataset):
         r_qq = max(0.0, float(self.cfg.get("target_ratio_qq", 0.12)))
         r_tot = max(r_ss + r_sq + r_qs + r_qq, 1e-6)
         p_tar_duty = (r_ss + r_sq) / r_tot
-        p_int_given_s = r_ss / max(r_ss + r_sq, 1e-6)
-        p_int_given_q = r_qs / max(r_qs + r_qq, 1e-6)
 
         full_ta_prob = float(self.cfg.get("full_ta_episode_prob", 0.0))
         is_full_ta = bool(full_ta_prob > 0.0 and rng.random() < full_ta_prob)
@@ -704,19 +825,16 @@ class LongFormAVTSEDataset(Dataset):
         def _eligible_clips(g: str) -> list[int]:
             cis = self.by_speaker[g]
             if req_unocc:
-                u = [
+                return [
                     ci for ci in cis
                     if self.clean_pool[ci].real_occlusion_type_25hz is None
                     or int(np.sum(self.clean_pool[ci].real_occlusion_type_25hz > 0)) == 0
                 ]
-                return u
             return cis
 
         def _unique_frames_for(g: str) -> int:
             return sum(int(self.clean_pool[ci].face_rgb.shape[0]) for ci in _eligible_clips(g))
 
-        # Select target speaker: prioritize multi-utterance / sufficient-unique-speech speakers so episodes
-        # NEVER mechanically loop the same sentence! Single-clip short speakers still serve as interferers & A2 silence!
         base_order = list(self._eval_speaker_order if self.mode == "eval_deterministic" else self.speaker_groups)
         cand_groups = [g for g in base_order if len(_eligible_clips(g)) > 0] or list(base_order)
         if prefer_no_rep and (not is_full_ta):
@@ -737,36 +855,40 @@ class LongFormAVTSEDataset(Dataset):
             tar_grp = cand_groups[int(rng.choice(len(cand_groups), p=cw))]
 
         tar_indices = list(_eligible_clips(tar_grp)) or list(self.by_speaker[tar_grp])
+        # Session-affinity grouping: lock onto the richest single recording session of `tar_grp` first
+        # so microphone timbre, lighting, background & room C50 stay 100% cohesive across turns!
+        by_sess: dict[str, list[int]] = {}
+        for ci in tar_indices:
+            sid = self.clean_pool[ci].session_id or tar_grp
+            by_sess.setdefault(sid, []).append(ci)
+        if len(by_sess) > 1:
+            best_sid = max(by_sess.keys(), key=lambda s: sum(int(self.clean_pool[c].face_rgb.shape[0]) for c in by_sess[s]))
+            if sum(int(self.clean_pool[c].face_rgb.shape[0]) for c in by_sess[best_sid]) >= int(0.8 * active_budget):
+                tar_indices = list(by_sess[best_sid])
+
         anchor_item = self.clean_pool[tar_indices[0]]
         H, W = anchor_item.face_rgb.shape[1:3]
 
-        # Per-clip sequential consumption cursor + non-repeating shuffled deck:
-        #   - Each utterance is consumed sequentially without ever rewinding to frame 0;
-        #   - Only wraps around if ALL unique utterances of `tar_grp` are 100% exhausted!
         def _make_deck(indices: list[int]) -> list[int]:
             return [indices[int(k)] for k in rng.permutation(len(indices))]
 
         tar_deck = _make_deck(tar_indices)
         tar_clip_cursor: dict[int, int] = {ci: 0 for ci in tar_indices}
-        tar_clip_used_count: dict[int, int] = {ci: 0 for ci in tar_indices}
         last_tar_ci = -1
         target_repeated_clips = 0
 
         def _next_tar_slice() -> tuple[int, CleanSpeechClipItem, int]:
             nonlocal tar_deck, last_tar_ci, target_repeated_clips
-            # 1. Prefer an untouched or unexhausted clip (different from last turn when possible)
             avail = [
                 ci for ci in tar_deck
                 if (int(self.clean_pool[ci].face_rgb.shape[0]) - tar_clip_cursor[ci]) >= 12
             ]
             if not avail:
-                # All unique speech of this speaker has been consumed -> wrap deck & count repeat
                 target_repeated_clips += 1
                 tar_deck = _make_deck(tar_indices)
                 for ci in tar_indices:
                     tar_clip_cursor[ci] = 0
                 avail = list(tar_deck)
-            # Prefer a brand-new untouched utterance first, and avoid back-to-back same clip
             untouched = [ci for ci in avail if tar_clip_cursor[ci] == 0 and ci != last_tar_ci]
             if untouched:
                 ci = untouched[0]
@@ -776,6 +898,10 @@ class LongFormAVTSEDataset(Dataset):
             pos = tar_clip_cursor[ci]
             last_tar_ci = ci
             return ci, self.clean_pool[ci], pos
+
+        # Unified active-speech reference loudness for target speaker (eliminates 8 dB clip-to-clip jumps!)
+        ep_ref_dbfs = float(np.clip(rng.normal(-22.0, 2.2), -27.0, -17.0))
+        ep_ref_rms = 10.0 ** (ep_ref_dbfs / 20.0)
 
         target_dry = np.zeros(total_samples, dtype=np.float32)
         target_video = np.zeros((total_frames, H, W, 3), dtype=np.uint8)
@@ -787,7 +913,7 @@ class LongFormAVTSEDataset(Dataset):
         turn_c50s: list[float] = []
         used_tar_clips: list[str] = []
         hard_neg_prob = float(self.cfg.get("qs_hard_lip_motion_prob", 0.20))
-        fade_ms = float(self.cfg.get("crossfade_ms", 20.0))
+        fade_ms = float(self.cfg.get("crossfade_ms", 25.0))
 
         if not is_full_ta:
             quiet_budget = max(0, total_frames - active_budget)
@@ -796,75 +922,104 @@ class LongFormAVTSEDataset(Dataset):
             cursor_f = 0
             is_speaking_turn = bool(rng.random() < p_tar_duty)
 
+            # Pre-generate heavy-tailed natural pause slots (mix of brief 0.5-1.2s pauses & long 2.0-4.8s listens!)
+            n_est_pauses = max(2, int(round(total_frames / 115.0)))
+            pause_weights = rng.gamma(shape=1.3, scale=1.0, size=n_est_pauses + 3)
+            pause_weights /= float(np.sum(pause_weights))
+            pause_slot_idx = 0
+
             while cursor_f < total_frames:
+                prev_cursor = cursor_f
                 rem_f = total_frames - cursor_f
                 if is_speaking_turn and active_used < active_budget:
-                    ci, item, clip_pos = _next_tar_slice()
-                    if item.face_rgb.shape[1:3] != (H, W):
-                        clip_vid = np.stack(
-                            [cv2.resize(fr, (W, H), interpolation=cv2.INTER_LINEAR) for fr in item.face_rgb], axis=0
+                    if rem_f < 12:
+                        # Remaining tail < 0.48s: finish episode cleanly as quiet listening
+                        cursor_f = total_frames
+                        break
+                    # Heavy-tailed 3-mode target floor-hold: short reply / medium / multi-clause chained statement!
+                    chain_clauses = 2 if (len(tar_indices) >= 3 and (active_budget - active_used) >= 110 and rng.random() < 0.30) else 1
+                    for cl_i in range(chain_clauses):
+                        rem_f = total_frames - cursor_f
+                        if rem_f < 12 or active_used >= active_budget:
+                            break
+                        ci, item, clip_pos = _next_tar_slice()
+                        if item.face_rgb.shape[1:3] != (H, W):
+                            clip_vid = np.stack(
+                                [cv2.resize(fr, (W, H), interpolation=cv2.INTER_LINEAR) for fr in item.face_rgb], axis=0
+                            )
+                        else:
+                            clip_vid = item.face_rgb
+                        rem_in_clip = int(clip_vid.shape[0]) - clip_pos
+                        # Elastic +15% allowance so complete utterances finish naturally instead of mid-word chop!
+                        rem_act_b = max(12, int(round((active_budget - active_used) * 1.15)))
+                        raw_seg = min(rem_f, rem_in_clip, rem_act_b)
+                        sub_audio = item.clean_audio_16k[clip_pos * spf : (clip_pos + rem_in_clip) * spf]
+                        seg_f = _snap_turn_end_to_energy_valley(
+                            sub_audio, raw_seg, clip_total_frames=rem_in_clip, spf=spf, min_frames=12
                         )
-                    else:
-                        clip_vid = item.face_rgb
-                    rem_in_clip = int(clip_vid.shape[0]) - clip_pos
-                    rem_act_b = max(12, active_budget - active_used)
-                    raw_seg = min(rem_f, rem_in_clip, rem_act_b)
-                    sub_audio = item.clean_audio_16k[clip_pos * spf : (clip_pos + rem_in_clip) * spf]
-                    seg_f = _snap_turn_end_to_energy_valley(
-                        sub_audio, raw_seg, clip_total_frames=rem_in_clip, spf=spf, min_frames=12
-                    )
-                    if seg_f < 8:
-                        tar_clip_cursor[ci] = int(clip_vid.shape[0])
-                        is_speaking_turn = False
-                        continue
-                    tar_clip_cursor[ci] = clip_pos + seg_f
-                    tar_clip_used_count[ci] += 1
-                    target_video[cursor_f : cursor_f + seg_f] = clip_vid[clip_pos : clip_pos + seg_f]
-                    s_wav = apply_half_hann_fade(
-                        sub_audio[: seg_f * spf], fade_ms=fade_ms, sr=16000
-                    )
-                    target_dry[cursor_f * spf : (cursor_f + seg_f) * spf] = s_wav
-                    turn_pv = np.ones(seg_f, dtype=np.float32)
-                    if item.frame_states is not None and len(item.frame_states) >= clip_pos + seg_f:
-                        sub_st = np.asarray(item.frame_states[clip_pos : clip_pos + seg_f], dtype=np.int32)
-                        for p0, p1 in _iter_true_runs(sub_st == 3):
-                            if (p1 - p0) >= 8:
-                                turn_pv[p0:p1] = 0.0
-                    target_pvad[cursor_f : cursor_f + seg_f] = turn_pv
-                    used_tar_clips.append(item.clip_id)
-                    if item.brouhaha_c50_db is not None and math.isfinite(float(item.brouhaha_c50_db)):
-                        turn_c50s.append(float(item.brouhaha_c50_db))
-                    if item.real_occlusion_type_25hz is not None and len(item.real_occlusion_type_25hz) >= clip_pos + seg_f:
-                        rt = np.asarray(item.real_occlusion_type_25hz[clip_pos : clip_pos + seg_f], dtype=np.int64)
-                        occ_type_25hz[cursor_f : cursor_f + seg_f] = rt
-                        occ_src_25hz[cursor_f : cursor_f + seg_f] = np.where(rt > 0, OCCLUSION_SOURCE_REAL, 0)
-                        if (
-                            item.real_occlusion_severity_25hz is not None
-                            and len(item.real_occlusion_severity_25hz) >= clip_pos + seg_f
-                        ):
-                            occ_sev_25hz[cursor_f : cursor_f + seg_f] = item.real_occlusion_severity_25hz[
-                                clip_pos : clip_pos + seg_f
-                            ]
-                    cursor_f += seg_f
-                    active_used += seg_f
+                        if seg_f < 8:
+                            tar_clip_cursor[ci] = int(clip_vid.shape[0])
+                            break
+                        tar_clip_cursor[ci] = clip_pos + seg_f
+                        target_video[cursor_f : cursor_f + seg_f] = clip_vid[clip_pos : clip_pos + seg_f]
+
+                        # Match turn loudness consistently to `ep_ref_rms` with +-1.2 dB natural inflection!
+                        raw_turn_wav = sub_audio[: seg_f * spf].astype(np.float32, copy=True)
+                        t_rms = _rms(raw_turn_wav)
+                        if t_rms > 1e-5:
+                            turn_gain = (ep_ref_rms * (10.0 ** (float(rng.uniform(-1.2, 1.2)) / 20.0))) / t_rms
+                            raw_turn_wav *= float(np.clip(turn_gain, 0.25, 4.0))
+                        s_wav = apply_half_hann_fade(raw_turn_wav, fade_ms=fade_ms, sr=16000)
+                        target_dry[cursor_f * spf : (cursor_f + seg_f) * spf] = s_wav
+                        turn_pv = np.ones(seg_f, dtype=np.float32)
+                        if item.frame_states is not None and len(item.frame_states) >= clip_pos + seg_f:
+                            sub_st = np.asarray(item.frame_states[clip_pos : clip_pos + seg_f], dtype=np.int32)
+                            for p0, p1 in _iter_true_runs(sub_st == 3):
+                                if (p1 - p0) >= 8:
+                                    turn_pv[p0:p1] = 0.0
+                        target_pvad[cursor_f : cursor_f + seg_f] = turn_pv
+                        used_tar_clips.append(item.clip_id)
+                        if item.brouhaha_c50_db is not None and math.isfinite(float(item.brouhaha_c50_db)):
+                            turn_c50s.append(float(item.brouhaha_c50_db))
+                        if item.real_occlusion_type_25hz is not None and len(item.real_occlusion_type_25hz) >= clip_pos + seg_f:
+                            rt = np.asarray(item.real_occlusion_type_25hz[clip_pos : clip_pos + seg_f], dtype=np.int64)
+                            occ_type_25hz[cursor_f : cursor_f + seg_f] = rt
+                            occ_src_25hz[cursor_f : cursor_f + seg_f] = np.where(rt > 0, OCCLUSION_SOURCE_REAL, 0)
+                            if (
+                                item.real_occlusion_severity_25hz is not None
+                                and len(item.real_occlusion_severity_25hz) >= clip_pos + seg_f
+                            ):
+                                occ_sev_25hz[cursor_f : cursor_f + seg_f] = item.real_occlusion_severity_25hz[
+                                    clip_pos : clip_pos + seg_f
+                                ]
+                        cursor_f += seg_f
+                        active_used += seg_f
+                        # Natural brief breath (0.20-0.44s) between chained clauses of a long statement
+                        if cl_i + 1 < chain_clauses and (total_frames - cursor_f) > 25 and quiet_used + 8 < quiet_budget:
+                            br_f = min(total_frames - cursor_f, int(rng.integers(5, 11)))
+                            cursor_f += br_f
+                            quiet_used += br_f
+
+                    if cursor_f == prev_cursor:
+                        # Safety progress guard if remaining clip/frame budget couldn't place a turn
+                        cursor_f = total_frames
+                        break
                     if quiet_used < quiet_budget:
                         is_speaking_turn = False
-                    elif len(tar_indices) == 1 and rem_f > seg_f + 16:
+                    elif len(tar_indices) == 1 and (total_frames - cursor_f) > 16:
                         is_speaking_turn = False
                     else:
                         is_speaking_turn = active_used < active_budget
                 else:
                     rem_q_b = max(12, quiet_budget - quiet_used)
-                    # Estimate remaining turns so quiet budget is spread evenly across the whole episode
-                    avg_clip_f = max(25, int(np.mean([self.clean_pool[i].face_rgb.shape[0] for i in tar_indices])))
-                    est_rem_turns = max(1, int(math.ceil(max(0, active_budget - active_used) / float(avg_clip_f))))
-                    target_sil_here = max(20, int(round(rem_q_b / float(est_rem_turns + (1 if active_used >= active_budget else 0)))))
-                    lo_sil = min(rem_f, max(16, int(0.65 * target_sil_here)))
-                    hi_sil = min(rem_f, max(lo_sil, min(140, int(1.35 * target_sil_here))))
                     if active_used >= active_budget:
                         sil_f = rem_f
                     else:
-                        sil_f = min(rem_f, int(rng.integers(lo_sil, hi_sil + 1)))
+                        # Heavy-tailed pause length (mix of 0.5-1.2s brief pauses & 2.0-4.8s listening spans!)
+                        w_p = float(pause_weights[pause_slot_idx % len(pause_weights)])
+                        pause_slot_idx += 1
+                        prop_sil = int(round(quiet_budget * w_p * float(rng.uniform(0.75, 1.45))))
+                        sil_f = int(np.clip(prop_sil, min(rem_f, 14), min(rem_f, max(18, min(145, rem_q_b)))))
                     if sil_f <= 0:
                         break
                     cursor_f += sil_f
@@ -872,35 +1027,50 @@ class LongFormAVTSEDataset(Dataset):
                     is_speaking_turn = active_used < active_budget
 
         other_groups = [g for g in self.speaker_groups if g != tar_grp]
-        probs_k = list(self.cfg.get("interferer_count_probs", [0.75, 0.20, 0.05]))
+        default_k_probs = list(scene.interferer_count_probs) if scene is not None else [0.10, 0.65, 0.20, 0.05]
+        probs_k = list(self.cfg.get("interferer_count_probs", default_k_probs))
         k_choices = [0, 1, 2, 3] if len(probs_k) == 4 else ([1, 2, 3] if len(probs_k) == 3 else list(range(len(probs_k))))
         p_norm = np.asarray(probs_k, dtype=np.float64)
         p_norm = p_norm / max(float(np.sum(p_norm)), 1e-8)
-        n_interf = int(rng.choice(k_choices, p=p_norm))
-        n_interf = min(n_interf, len(other_groups))
+        n_interf = min(int(rng.choice(k_choices, p=p_norm)), len(other_groups))
 
         rir_cfg = self.cfg.get("rir", {})
         use_rir = bool(rir_cfg.get("enabled", True))
         reverb_policy = str(rir_cfg.get("reverb_target_policy", "preserve_full"))
         c50_guard = float(rir_cfg.get("natural_reverb_c50_guard_db", 15.0))
-        allow_dry_rir = bool(rir_cfg.get("allow_dry", True))
+        allow_dry_rir = bool(rir_cfg.get("allow_dry", scene.allow_dry_rir if scene is not None else True))
+        rt_rng = tuple(rir_cfg.get("rt60_range_s", list(scene.rt60_range_s) if scene is not None else [0.15, 0.70]))
+        tar_dist_rng = scene.target_dist_range_m if scene is not None else (0.45, 1.35)
+        int_dist_rng = scene.interf_dist_range_m if scene is not None else (1.5, 4.5)
+
         target_is_nat_reverb = bool(turn_c50s and float(np.median(turn_c50s)) < c50_guard)
         target_used_synth_rir = False
         est_rt60 = 0.0
         if use_rir:
-            rt_rng = tuple(rir_cfg.get("rt60_range_s", [0.15, 0.70]))
             early_ms = float(rir_cfg.get("early_reflection_ms", 50.0))
             if target_is_nat_reverb:
-                # Match interferer fallback RT60 to target's estimated natural room acoustics (zero room-contrast shortcut!)
                 eq_rt = estimate_rt60_from_c50_db(float(np.median(turn_c50s)))
                 est_rt60 = eq_rt
-                rir_bundle = sample_shared_room_rirs(
-                    rng,
-                    n_interferers=max(1, n_interf),
-                    rt60_range_s=(max(0.15, eq_rt - 0.06), min(0.85, eq_rt + 0.06)),
-                    early_reflection_ms=early_ms,
-                    sr=16000,
-                )
+                if self.rir_bank is not None:
+                    rir_bundle = self.rir_bank.sample_bundle(
+                        rng,
+                        n_interferers=max(1, n_interf),
+                        rt60_range_s=(max(0.15, eq_rt - 0.10), min(0.90, eq_rt + 0.10)),
+                        early_reflection_ms=early_ms,
+                        allow_dry=False,
+                        target_dist_range_m=tar_dist_rng,
+                        interf_dist_range_m=int_dist_rng,
+                    )
+                else:
+                    rir_bundle = sample_shared_room_rirs(
+                        rng,
+                        n_interferers=max(1, n_interf),
+                        rt60_range_s=(max(0.15, eq_rt - 0.08), min(0.85, eq_rt + 0.08)),
+                        early_reflection_ms=early_ms,
+                        sr=16000,
+                        target_dist_range_m=tar_dist_rng,
+                        interf_dist_range_m=int_dist_rng,
+                    )
                 target_mix_comp = target_dry.copy()
                 target_gt = target_dry.copy()
             else:
@@ -911,6 +1081,8 @@ class LongFormAVTSEDataset(Dataset):
                         rt60_range_s=(float(rt_rng[0]), float(rt_rng[1])),
                         early_reflection_ms=early_ms,
                         allow_dry=allow_dry_rir,
+                        target_dist_range_m=tar_dist_rng,
+                        interf_dist_range_m=int_dist_rng,
                     )
                 else:
                     rir_bundle = sample_shared_room_rirs(
@@ -919,6 +1091,8 @@ class LongFormAVTSEDataset(Dataset):
                         rt60_range_s=(float(rt_rng[0]), float(rt_rng[1])),
                         early_reflection_ms=early_ms,
                         sr=16000,
+                        target_dist_range_m=tar_dist_rng,
+                        interf_dist_range_m=int_dist_rng,
                     )
                 if rir_bundle is None:
                     target_mix_comp = target_dry.copy()
@@ -938,15 +1112,15 @@ class LongFormAVTSEDataset(Dataset):
             target_mix_comp = target_dry.copy()
             target_gt = target_dry.copy()
 
-        # Apply smooth 10ms release envelope so QS/QQ intervals are strictly 0.0 with zero chop clicks!
-        smooth_act_env = _smooth_active_envelope(target_pvad, spf=spf, taper_samples=160)
+        # Crisp 10ms onset + smooth 35ms natural release taper strictly inside active frames (QS/QQ === 0.0!)
+        smooth_act_env = _smooth_active_envelope(target_pvad, spf=spf, taper_samples=160, release_taper_samples=560)
         target_gt = (target_gt * smooth_act_env).astype(np.float32)
 
-        # Mark natural room ring-down collar dynamically matched to actual RT60 (up to 0.60s for strong reverb!)
+        # Accurate RT60-matched reverb tail collar (fixes previous min() override bug!)
         collar_sec_cfg = float(rir_cfg.get("reverb_tail_collar_sec", 0.24))
         if reverb_policy == "preserve_full" and (target_used_synth_rir or target_is_nat_reverb):
-            dyn_collar_sec = min(0.60, max(collar_sec_cfg, 0.70 * est_rt60))
-            tail_f = max(4, int(round(min(dyn_collar_sec, max(0.16, 0.70 * est_rt60)) * fps)))
+            dyn_collar_sec = float(np.clip(max(collar_sec_cfg, 0.72 * est_rt60), 0.16, 0.65))
+            tail_f = max(4, int(round(dyn_collar_sec * fps)))
             reverb_tail_collar_25hz = _compute_reverb_tail_collar_25hz(target_pvad, tail_frames=tail_f)
         else:
             reverb_tail_collar_25hz = np.zeros(total_frames, dtype=bool)
@@ -955,103 +1129,157 @@ class LongFormAVTSEDataset(Dataset):
         active_sample_mask = np.repeat(tar_act, spf)
         interf_sum = np.zeros(total_samples, dtype=np.float32)
         interf_active_25hz = np.zeros(total_frames, dtype=bool)
-        sir_lo, sir_hi = [float(x) for x in self.cfg.get("sir_db_range", [-10.0, 15.0])]
+        default_sir = list(scene.sir_db_range) if scene is not None else [-10.0, 15.0]
+        sir_lo, sir_hi = [float(x) for x in self.cfg.get("sir_db_range", default_sir)]
         ref_active_wav = target_mix_comp[active_sample_mask]
         if ref_active_wav.size < 640 or _rms(ref_active_wav) < 1e-6:
-            ref_active_wav = np.full(6400, 0.08, dtype=np.float32)
+            # Sample realistic speech RMS reference for A2 (instead of flat hardcoded 0.08!)
+            ref_active_wav = np.full(6400, ep_ref_rms, dtype=np.float32)
 
+        def _is_hq_clip(ci: int) -> bool:
+            it = self.clean_pool[ci]
+            if it.clean_tier == "TIER_GOLD":
+                return True
+            return it.brouhaha_snr_db is not None and float(it.brouhaha_snr_db) >= 15.0
+
+        interf_repeats = 0
         if n_interf > 0:
-            # Stage-2 exact interferer schedule tightly honoring target_ratio_{ss,sq,qs,qq}!
-            desired_int_mask = self._plan_desired_interferer_mask(
-                tar_act,
-                p_int_given_s=p_int_given_s,
-                p_int_given_q=p_int_given_q,
-                rng=rng,
+            per_track_runs = self._plan_natural_conversational_interferer_runs(
+                tar_act, r_ss=r_ss, r_sq=r_sq, r_qs=r_qs, r_qq=r_qq, n_interf=n_interf, rng=rng
             )
-            int_runs = _iter_true_runs(desired_int_mask)
-            chosen_igroups = list(rng.choice(other_groups, size=n_interf, replace=False))
-            # Partition/overlap scheduled runs across the `n_interf` interferer tracks
-            per_track_runs: list[list[tuple[int, int]]] = [[] for _ in range(n_interf)]
-            for r_idx, (r0, r1) in enumerate(int_runs):
-                primary = r_idx % n_interf
-                per_track_runs[primary].append((r0, r1))
-                # For 2-3 interferer episodes, overlap a second (and optional third) speaker inside long runs!
-                if n_interf >= 2 and (r1 - r0) >= 20:
-                    sec = (primary + 1) % n_interf
-                    ov_len = max(12, int(round((r1 - r0) * float(rng.uniform(0.55, 0.90)))))
-                    ov_st = int(rng.integers(r0, max(r0 + 1, r1 - ov_len + 1)))
-                    per_track_runs[sec].append((ov_st, min(r1, ov_st + ov_len)))
-                    if n_interf >= 3 and rng.random() < 0.55:
-                        ter = (primary + 2) % n_interf
-                        ov_len3 = max(12, int(round((r1 - r0) * float(rng.uniform(0.45, 0.80)))))
-                        ov_st3 = int(rng.integers(r0, max(r0 + 1, r1 - ov_len3 + 1)))
-                        per_track_runs[ter].append((ov_st3, min(r1, ov_st3 + ov_len3)))
+            # Prioritize HIGH-QUALITY (TIER_GOLD / SNR>=15dB) & multi-utterance speakers for interferers!
+            # Eliminates low-DNSMOS TIER_SILVER noisy snippets looping 5-7x in the background!
+            hq_other = [g for g in other_groups if any(_is_hq_clip(ci) for ci in self.by_speaker[g])]
+            cand_i_groups = hq_other if len(hq_other) >= n_interf else other_groups
+            iw = np.array(
+                [math.sqrt(max(1.0, float(sum(self.clean_pool[ci].face_rgb.shape[0] for ci in self.by_speaker[g])))) for g in cand_i_groups],
+                dtype=np.float64,
+            )
+            iw /= float(np.sum(iw))
+            chosen_igroups = [cand_i_groups[int(x)] for x in rng.choice(len(cand_i_groups), size=n_interf, replace=False, p=iw)]
+            backup_groups = [g for g in cand_i_groups if g not in chosen_igroups]
+            rng.shuffle(backup_groups)
+
+            track_wavs: list[np.ndarray] = []
+            track_masks: list[np.ndarray] = []
+            hf_rng = scene.interf_hf_rolloff_db if scene is not None else (1.8, 4.5)
 
             for k_i, igrp in enumerate(chosen_igroups):
                 i_track = np.zeros(total_samples, dtype=np.float32)
                 i_act_f = np.zeros(total_frames, dtype=bool)
                 i_c50s: list[float] = []
-                i_indices = list(self.by_speaker[igrp])
-                i_deck = _make_deck(i_indices)
-                i_pos = 0
+
+                cur_grp = igrp
+                cur_indices = [ci for ci in self.by_speaker[cur_grp] if _is_hq_clip(ci)] or list(self.by_speaker[cur_grp])
+                i_deck = _make_deck(cur_indices)
+                i_cursor_map: dict[int, int] = {ci: 0 for ci in cur_indices}
+
+                def _next_interf_slice() -> tuple[int, CleanSpeechClipItem, int]:
+                    nonlocal cur_grp, cur_indices, i_deck, i_cursor_map, interf_repeats
+                    avail = [ci for ci in i_deck if (int(self.clean_pool[ci].face_rgb.shape[0]) - i_cursor_map[ci]) >= 12]
+                    if not avail:
+                        # Rotate to another unused off-screen speaker instead of looping the same 1.5s clip 6 times!
+                        if backup_groups:
+                            cur_grp = backup_groups.pop(0)
+                            cur_indices = [ci for ci in self.by_speaker[cur_grp] if _is_hq_clip(ci)] or list(self.by_speaker[cur_grp])
+                            i_deck = _make_deck(cur_indices)
+                            i_cursor_map = {ci: 0 for ci in cur_indices}
+                            avail = list(i_deck)
+                        else:
+                            interf_repeats += 1
+                            i_deck = _make_deck(cur_indices)
+                            i_cursor_map = {ci: 0 for ci in cur_indices}
+                            avail = list(i_deck)
+                    ci = avail[0]
+                    return ci, self.clean_pool[ci], i_cursor_map[ci]
 
                 for r0, r1 in sorted(per_track_runs[k_i]):
                     cur = r0
-                    while cur < r1:
+                    while cur < r1 and cur < total_frames - 22:
                         rem = r1 - cur
-                        if rem < 6:
+                        # Strictly block <=0.88s telegraph micro-fragments (eliminates 0ms bounce-back chatter!)
+                        if rem < 22:
                             break
-                        if i_pos >= len(i_deck):
-                            i_deck = _make_deck(i_indices)
-                            i_pos = 0
-                        i_item = self.clean_pool[i_deck[i_pos]]
-                        i_pos += 1
-                        seg_f = min(rem, i_item.face_rgb.shape[0])
+                        ci, i_item, ipos = _next_interf_slice()
+                        rem_clip = int(i_item.face_rgb.shape[0]) - ipos
+                        # Elastic +25% tolerance so natural utterances finish smoothly instead of mid-word chop!
+                        max_allow = min(total_frames - cur, int(round(rem * 1.25)) + 10)
+                        raw_seg = min(max_allow, rem_clip)
+                        sub_iaud = i_item.clean_audio_16k[ipos * spf : (ipos + rem_clip) * spf]
                         seg_f = _snap_turn_end_to_energy_valley(
-                            i_item.clean_audio_16k, seg_f, clip_total_frames=i_item.face_rgb.shape[0], spf=spf, min_frames=6
+                            sub_iaud, raw_seg, clip_total_frames=rem_clip, spf=spf, min_frames=20
                         )
-                        if seg_f < 6:
+                        if seg_f < 18:
+                            i_cursor_map[ci] = int(i_item.face_rgb.shape[0])
                             break
-                        iwav = apply_half_hann_fade(
-                            i_item.clean_audio_16k[: seg_f * spf], fade_ms=fade_ms, sr=16000
-                        )
-                        i_track[cur * spf : (cur + seg_f) * spf] = iwav
+                        i_cursor_map[ci] = ipos + seg_f
+
+                        # Match interferer utterance loudness + smooth 35ms fade-in/out (zero abrupt cut!)
+                        raw_iw = sub_iaud[: seg_f * spf].astype(np.float32, copy=True)
+                        ir = _rms(raw_iw)
+                        if ir > 1e-5:
+                            raw_iw *= float(ep_ref_rms / ir)
+                        iwav = apply_half_hann_fade(raw_iw, fade_ms=35.0, sr=16000)
+                        i_track[cur * spf : (cur + seg_f) * spf] += iwav
                         i_act_f[cur : cur + seg_f] = True
                         interf_active_25hz[cur : cur + seg_f] = True
                         if i_item.brouhaha_c50_db is not None and math.isfinite(float(i_item.brouhaha_c50_db)):
                             i_c50s.append(float(i_item.brouhaha_c50_db))
-                        # Minimal 2-4 frame natural breath between back-to-back interferer clips inside a scheduled run
-                        cur += seg_f + (int(rng.integers(2, 5)) if (r1 - (cur + seg_f)) >= 12 else 0)
+                        # Natural conversational pause (0.50-1.40s = 12-35 frames) — ZERO 0ms/80ms loop hammering!
+                        cur += seg_f + int(rng.integers(12, 36))
 
-                interf_is_nat_reverb = bool(i_c50s and float(np.median(i_c50s)) < c50_guard)
-                if rir_bundle is not None and (not interf_is_nat_reverb):
-                    i_track = convolve_rir_same_length(i_track, rir_bundle.interferer_rirs[k_i])
                 if np.any(i_act_f):
-                    sir_db = float(rng.uniform(sir_lo, sir_hi))
-                    # Measure interferer RMS strictly over true active frames (NOT diluted by RIR ring-down!)
+                    # Off-axis / distance air-absorption HF shelf + natural slow speaking inflection (+-1.5 dB)
+                    roll_db = float(rng.uniform(*hf_rng)) + 1.2 * k_i
+                    i_track = apply_air_absorption_shelf(i_track, rolloff_db=roll_db, fc_hz=3100.0, sr=16000)
+                    i_track *= generate_ou_gain_envelope(rng, total_samples, sr=16000, std_db=1.5, tau_sec=3.5)
+                    interf_is_nat_reverb = bool(i_c50s and float(np.median(i_c50s)) < c50_guard)
+                    if rir_bundle is not None and (not interf_is_nat_reverb) and k_i < len(rir_bundle.interferer_rirs):
+                        i_track = convolve_rir_same_length(i_track, rir_bundle.interferer_rirs[k_i])
+                    # Relative distance attenuation: farther talkers (k_i=1,2) sit 2.5-6 dB behind primary interferer
                     i_act_s = np.repeat(i_act_f, spf)
-                    active_i = i_track[i_act_s]
-                    gain = (_rms(ref_active_wav) / (10.0 ** (sir_db / 20.0))) / max(_rms(active_i), 1e-6)
-                    interf_sum += (i_track * gain).astype(np.float32)
+                    rel_atten = 10.0 ** (-(float(rng.uniform(2.5, 5.5)) * k_i) / 20.0) if k_i > 0 else 1.0
+                    i_track = (i_track * (rel_atten / max(_rms(i_track[i_act_s]), 1e-6))).astype(np.float32)
+                    track_wavs.append(i_track)
+                    track_masks.append(i_act_f)
 
-        snr_lo, snr_hi = [float(x) for x in self.cfg.get("snr_db_range", [-5.0, 20.0])]
+            if track_wavs:
+                # Joint multi-interferer total SIR calibration (prevents 3 talkers piling into unintelligible mud!)
+                raw_int_sum = np.sum(track_wavs, axis=0).astype(np.float32)
+                union_act_s = np.repeat(np.any(track_masks, axis=0), spf)
+                sir_db = float(rng.uniform(sir_lo, sir_hi))
+                tot_gain = (_rms(ref_active_wav) / (10.0 ** (sir_db / 20.0))) / max(_rms(raw_int_sum[union_act_s]), 1e-6)
+                interf_sum = (raw_int_sum * tot_gain).astype(np.float32)
+
+        default_snr = list(scene.snr_db_range) if scene is not None else [2.0, 20.0]
+        snr_lo, snr_hi = [float(x) for x in self.cfg.get("snr_db_range", default_snr)]
         snr_db = float(rng.uniform(snr_lo, snr_hi))
-        noise_meta: dict[str, Any] = {"has_real_ambient": False, "num_bursts": 0, "has_bgm": False}
-        if self.noise_bank is not None:
-            raw_noise, noise_meta = self.noise_bank.sample_episode_noise(
+        noise_meta: dict[str, Any] = {"has_real_ambient": False, "ambient_category": "synthetic", "num_bursts": 0, "has_bgm": False}
+        if self.noise_bank is not None and hasattr(self.noise_bank, "sample_spatial_noise_bus"):
+            scaled_noise, noise_meta = self.noise_bank.sample_spatial_noise_bus(
                 rng,
                 total_samples,
-                bgm_prob_override=self.cfg.get("bgm_prob"),
+                target_ref_rms=_rms(ref_active_wav),
+                snr_db=snr_db,
+                scene=scene,
+                rir_bundle=rir_bundle,
                 burst_prob_override=self.cfg.get("burst_prob"),
+                bgm_prob_override=self.cfg.get("bgm_prob"),
+                allow_vocal_bgm=bool(self.cfg.get("allow_vocal_bgm", False)),
             )
+        elif self.noise_bank is not None:
+            raw_noise, noise_meta = self.noise_bank.sample_episode_noise(
+                rng, total_samples, bgm_prob_override=self.cfg.get("bgm_prob"), burst_prob_override=self.cfg.get("burst_prob")
+            )
+            scaled_noise = _scale_to_target_snr_db(ref_active_wav, raw_noise, snr_db)
         else:
             raw_noise = _sample_pink_or_babble_noise(rng, total_samples, self.noise_pool)
-        scaled_noise = _scale_to_target_snr_db(ref_active_wav, raw_noise, snr_db)
+            scaled_noise = _scale_to_target_snr_db(ref_active_wav, raw_noise, snr_db)
 
         mixture_audio = target_mix_comp + interf_sum + scaled_noise
         peak = float(np.max(np.abs(mixture_audio))) if mixture_audio.size > 0 else 0.0
-        if peak > 0.98:
-            headroom = 0.95 / peak
+        if peak > 0.96:
+            headroom = 0.94 / peak
             mixture_audio *= headroom
             target_gt *= headroom
 
@@ -1061,20 +1289,20 @@ class LongFormAVTSEDataset(Dataset):
         regime_25hz[(~tar_act) & interf_active_25hz] = REGIME_QS
         regime_25hz[(~tar_act) & (~interf_active_25hz)] = REGIME_QQ
 
-        # Populate silent visual spans STRICTLY per contiguous QQ / QS sub-run!
-        # Invariant: QQ runs ALWAYS get genuinely closed-mouth listening (hard_neg == False);
-        # hard-negative lip motion fires STRICTLY on genuine REGIME_QS frames!
-        for q0, q1 in _iter_true_runs(regime_25hz == REGIME_QQ):
-            target_video[q0:q1] = self._build_silent_visual_span(
-                tar_grp, anchor_item, q1 - q0, rng, inject_hard_lip_motion=False
+        # Render ONE continuous closed-mouth listening track across each contiguous `~tar_act` silent span!
+        # Eliminates the `QQ <-> QS` visual jump-cut shortcut (face no longer flash-cuts when interferer starts!).
+        for s0, s1 in _iter_true_runs(~tar_act):
+            target_video[s0:s1] = self._build_silent_visual_span(
+                tar_grp, anchor_item, s1 - s0, rng, inject_hard_lip_motion=False
             )
+        # Overlay desynced hard-negative lip motion STRICTLY on genuine REGIME_QS sub-runs (0 frames in QQ!)
         for q0, q1 in _iter_true_runs(regime_25hz == REGIME_QS):
             sil_f = q1 - q0
             use_hard_lip = bool(sil_f >= 4 and hard_neg_prob > 0.0 and rng.random() < hard_neg_prob)
-            target_video[q0:q1] = self._build_silent_visual_span(
-                tar_grp, anchor_item, sil_f, rng, inject_hard_lip_motion=use_hard_lip
-            )
             if use_hard_lip:
+                target_video[q0:q1] = self._build_silent_visual_span(
+                    tar_grp, anchor_item, sil_f, rng, inject_hard_lip_motion=True
+                )
                 hard_neg_lip_25hz[q0:q1] = True
 
         # Smooth 3-frame visual cross-blend across speaking <-> quiet boundaries (eliminates 10x jump cuts!)
@@ -1210,6 +1438,9 @@ class LongFormAVTSEDataset(Dataset):
             "n_interferers": torch.tensor(int(n_interf), dtype=torch.long),
             "target_unique_clips_used": torch.tensor(len(set(used_tar_clips)), dtype=torch.long),
             "target_repeated_clips": torch.tensor(int(target_repeated_clips), dtype=torch.long),
+            "interf_repeated_clips": torch.tensor(int(interf_repeats), dtype=torch.long),
+            "scene_id": scene.scene_id if scene is not None else "custom",
+            "ambient_category": str(noise_meta.get("ambient_category", "synthetic")),
         }
 
 

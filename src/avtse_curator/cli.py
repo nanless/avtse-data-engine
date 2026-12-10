@@ -392,7 +392,7 @@ def main_build_benchmark() -> None:
     """Build deterministic Track A frozen 6-bucket long-form AV-TSE benchmark."""
     from avtse_curator.benchmark.frozen_builder import BENCHMARK_BUCKETS, build_frozen_longform_benchmark
     from avtse_curator.dataset.longform_mixer import load_curated_asset_bundle
-    from avtse_curator.dataset.noise_bank import ThreeLayerNoiseBank
+    from avtse_curator.dataset.noise_bank import ThreeLayerNoiseBank, discover_default_natural_noise_dirs
     from avtse_curator.dataset.rir_bank import HybridRIRBank
     from avtse_curator.dataset.visual_degradation import AlphaMattingOccluderBank
 
@@ -401,9 +401,10 @@ def main_build_benchmark() -> None:
     ap.add_argument("--out-dir", required=True, help="Benchmark output directory")
     ap.add_argument("--dedup-manifest", default=None, help="Optional dedup_manifest.json from avtse-dedup-speakers")
     ap.add_argument("--rir-root", default=None, help="Optional real measured RIR root (uses test split)")
-    ap.add_argument("--ambient-noise-dir", default=None)
-    ap.add_argument("--burst-noise-dir", default=None)
-    ap.add_argument("--music-dir", default=None)
+    ap.add_argument("--noise-root", default=None, help="Auto-discover WHAM/DEMAND/CHiME4/QUT/manual/DNS5/MUSAN under noise root")
+    ap.add_argument("--ambient-noise-dir", nargs="*", default=None)
+    ap.add_argument("--burst-noise-dir", nargs="*", default=None)
+    ap.add_argument("--music-dir", nargs="*", default=None)
     ap.add_argument("--occluder-dir", default=None, help="Optional RGBA PNG occluder directory (uses test split)")
     ap.add_argument("--scale", type=float, default=1.0, help="Scale default 600-episode bucket counts (e.g. 0.1 = 60)")
     ap.add_argument("--duration-sec", type=float, default=None, help="Optional uniform episode duration override")
@@ -419,11 +420,19 @@ def main_build_benchmark() -> None:
 
     rir_b = HybridRIRBank(args.rir_root, split="test") if args.rir_root else None
     noise_b = None
-    if args.ambient_noise_dir or args.burst_noise_dir or args.music_dir:
+    amb_dirs: list[str | Path] = list(args.ambient_noise_dir or [])
+    bst_dirs: list[str | Path] = list(args.burst_noise_dir or [])
+    mus_dirs: list[str | Path] = list(args.music_dir or [])
+    if args.noise_root:
+        disc = discover_default_natural_noise_dirs(args.noise_root)
+        amb_dirs = amb_dirs or disc["ambient_dirs"]
+        bst_dirs = bst_dirs or disc["burst_dirs"]
+        mus_dirs = mus_dirs or disc["music_dirs"]
+    if amb_dirs or bst_dirs or mus_dirs:
         noise_b = ThreeLayerNoiseBank(
-            ambient_dirs=[args.ambient_noise_dir] if args.ambient_noise_dir else (),
-            burst_dirs=[args.burst_noise_dir] if args.burst_noise_dir else (),
-            music_dirs=[args.music_dir] if args.music_dir else (),
+            ambient_dirs=amb_dirs,
+            burst_dirs=bst_dirs,
+            music_dirs=mus_dirs,
             split="test",
         )
     occ_b = AlphaMattingOccluderBank(args.occluder_dir, split="test") if args.occluder_dir else None
