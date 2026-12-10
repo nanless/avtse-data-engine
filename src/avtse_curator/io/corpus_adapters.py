@@ -355,7 +355,9 @@ class DirectoryVideoCorpusAdapter(BaseCorpusAdapter):
             rel = vp.relative_to(self.root_dir)
             parts = rel.parts
             spk = parts[0] if len(parts) > self.speaker_depth else None
-            grp = "/".join(parts[:-1]) if len(parts) > 1 else vp.stem
+            # Group by true speaker_id when present (e.g. VoxCeleb2 `id00012/videoA` & `id00012/videoB`
+            # MUST share `voxceleb2:id00012` so the same person is never mixed against themselves!)
+            grp = spk if spk is not None else ("/".join(parts[:-1]) if len(parts) > 1 else vp.stem)
             sib_wav = vp.with_suffix(".wav")
             sib_flac = vp.with_suffix(".flac")
             aud_p = str(sib_wav) if sib_wav.is_file() else (str(sib_flac) if sib_flac.is_file() else None)

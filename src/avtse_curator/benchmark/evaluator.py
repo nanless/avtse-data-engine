@@ -54,6 +54,7 @@ def evaluate_benchmark_directory(
             pvad = lbl["target_pvad"]
             reg = lbl["regime_25hz"]
             collar = lbl["reverb_tail_collar_25hz"]
+            hard_neg = lbl["hard_neg_lip_motion_25hz"] if "hard_neg_lip_motion_25hz" in lbl else None
             occ_t = lbl["occlusion_type_25hz"]
             occ_el = lbl["occlusion_elapsed_sec_25hz"]
 
@@ -83,6 +84,7 @@ def evaluate_benchmark_directory(
             pvad,
             regime_25hz=reg,
             reverb_tail_collar_25hz=collar,
+            hard_neg_lip_motion_25hz=hard_neg,
             occlusion_type_25hz=occ_t,
             occlusion_elapsed_sec_25hz=occ_el,
         )
@@ -102,6 +104,9 @@ def evaluate_benchmark_directory(
         "fer",
         "qs_esr_db",
         "qs_fer",
+        "hard_neg_qs_esr_db",
+        "hard_neg_qs_fer",
+        "closed_qs_fer",
         "qq_output_power_dbfs",
         "vis_active_si_sdri_db",
         "occ_all_si_sdri_db",
@@ -110,14 +115,24 @@ def evaluate_benchmark_directory(
         "occ_5s_plus_si_sdri_db",
     ]
     overall = {k: _agg_metric([r.get(k) for r in per_ep]) for k in metric_keys}
+    overall_valid_counts = {
+        k: sum(1 for r in per_ep if r.get(k) is not None and np.isfinite(float(r[k]))) for k in metric_keys
+    }
     bucket_scores = {
-        b: {"num_episodes": len(rows), **{k: _agg_metric([r.get(k) for r in rows]) for k in metric_keys}}
+        b: {
+            "num_episodes": len(rows),
+            **{k: _agg_metric([r.get(k) for r in rows]) for k in metric_keys},
+            "valid_counts": {
+                k: sum(1 for r in rows if r.get(k) is not None and np.isfinite(float(r[k]))) for k in metric_keys
+            },
+        }
         for b, rows in sorted(by_bucket.items())
     }
     report = {
         "benchmark_dir": str(bdir),
         "total_episodes": len(per_ep),
         "overall": overall,
+        "overall_valid_counts": overall_valid_counts,
         "by_bucket": bucket_scores,
         "episodes": per_ep,
     }

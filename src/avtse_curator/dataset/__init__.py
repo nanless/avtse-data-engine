@@ -8,6 +8,7 @@ from avtse_curator.dataset.longform_mixer import (
     CleanSpeechClipItem,
     LongFormAVTSEDataset,
     collate_avtse_batch,
+    load_curated_asset_bundle,
     load_curated_asset_pool,
 )
 from avtse_curator.dataset.noise_bank import ThreeLayerNoiseBank
@@ -67,6 +68,7 @@ __all__ = [
     "compute_occlusion_elapsed_sec_25hz",
     "convolve_rir_same_length",
     "estimate_rt60_from_c50_db",
+    "load_curated_asset_bundle",
     "load_curated_asset_pool",
     "palindrome_loop_frames",
     "sample_shared_room_rirs",

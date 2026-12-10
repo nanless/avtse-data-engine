@@ -40,7 +40,7 @@ avtse-build-benchmark \
   --rir-root /root/group-shared/voiceprint/data/noise/rirs_noises/RIRS_NOISES \
   --ambient-noise-dir /root/group-shared/voiceprint/data/noise/DNS5_noise_fullband_vad_filtered \
   --burst-noise-dir /root/group-shared/voiceprint/data/noise/AudioSet_balanced_nohuman \
-  --music-dir /root/group-shared/voiceprint/data/noise/musan/music \
+  --music-dir /root/group-shared/voiceprint/data/noise/musan/musan/music \
   --scale 0.1 \
   --seed 202601 \
   --out-dir outputs/benchmarks/avtse_bench_v1

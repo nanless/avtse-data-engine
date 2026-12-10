@@ -129,9 +129,22 @@ def _compute_mar_from_detection(det: FaceDetection | None, mouth_gray_patch: np.
     if det is not None and det.landmarks_106 is not None and det.landmarks_106.shape == (106, 2):
         pts = det.landmarks_106
         w = float(np.linalg.norm(pts[61] - pts[52])) + 1e-6
-        ih = float(np.linalg.norm(pts[60] - pts[62]))
-        oh = float(np.linalg.norm(pts[53] - pts[71]))
-        return float(np.clip(0.72 * (ih / w) + 0.28 * max(0.0, (oh / w) - 0.18), 0.0, 1.5))
+        ih_c = float(np.linalg.norm(pts[60] - pts[62]))
+        # Use side inner-lip pairs (54,66) & (57,70) when populated (nonzero), else pure center inner opening;
+        # omits the inverted outer-lip height term that falsely penalized relaxed full closed lips!
+        has_sides = bool(
+            np.any(pts[54] != 0.0)
+            and np.any(pts[66] != 0.0)
+            and np.any(pts[57] != 0.0)
+            and np.any(pts[70] != 0.0)
+        )
+        if has_sides:
+            ih_l = float(np.linalg.norm(pts[54] - pts[66]))
+            ih_r = float(np.linalg.norm(pts[57] - pts[70]))
+            ih = 0.50 * ih_c + 0.25 * ih_l + 0.25 * ih_r
+        else:
+            ih = ih_c
+        return float(np.clip(ih / w, 0.0, 1.5))
     h, w = mouth_gray_patch.shape[:2]
     inner = mouth_gray_patch[int(0.28 * h) : int(0.72 * h), int(0.22 * w) : int(0.78 * w)].astype(np.float32)
     if inner.size == 0:
@@ -159,6 +172,8 @@ def _detect_crop_lip_occlusion(warped_rgb: np.ndarray, pts5: np.ndarray) -> tupl
     if not ref_parts:
         return OCCLUSION_NONE, 0.0
     skin_mu = np.median(np.concatenate(ref_parts, axis=0).astype(np.float32), axis=0)
+    skin_lum = max(float(np.mean(skin_mu)), 15.0)
+    skin_chr = skin_mu / max(float(np.sum(skin_mu)), 1e-3)
     # Tighter mouth ROI excluding neck/collar below 0.90H
     my0, my1, mx0, mx1 = int(0.58 * H), int(0.90 * H), int(0.24 * W), int(0.76 * W)
     ym, xm = (my0 + my1) // 2, (mx0 + mx1) // 2
@@ -173,8 +188,18 @@ def _detect_crop_lip_occlusion(warped_rgb: np.ndarray, pts5: np.ndarray) -> tupl
         if q.size == 0:
             continue
         qf = q.astype(np.float32)
+        q_mu = np.mean(qf, axis=(0, 1))
+        q_lum = float(np.mean(q_mu))
+        q_std = float(np.std(qf))
         dist = float(np.mean(np.abs(qf - skin_mu[None, None, :])))
-        if dist >= 44.0 and float(np.std(qf)) < 38.0:
+        q_chr = q_mu / max(float(np.sum(q_mu)), 1e-3)
+        chroma_diff = float(np.sum(np.abs(q_chr - skin_chr)))
+        # Reject natural overhead chin shadows, dim backlighting & textured beards:
+        # Flag ONLY genuine uniform dark occluders on normally lit faces (black foam mic: skin_lum>=80, lum_ratio<0.30, std<14)
+        # OR solid foreign-color occluders (surgical mask/cup/colored bar: high chromaticity shift + low texture)!
+        is_dark_solid = (skin_lum >= 80.0) and (q_lum < 0.30 * skin_lum) and (q_std < 14.0)
+        is_foreign_solid = (dist >= 48.0) and (chroma_diff >= 0.16) and (q_std < 26.0)
+        if is_dark_solid or is_foreign_solid:
             anom += 1
     if anom >= 3:
         return OCCLUSION_FULL, 0.92

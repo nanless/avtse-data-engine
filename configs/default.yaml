@@ -99,6 +99,8 @@ quality_gates:
   stage2_visual:
     min_face_presence_ratio: 0.85
     anchor_max_norm_dist: 0.28
+    min_face_sharpness_lap_var: 25.0
+    max_dup_frame_frac: 0.55
   stage3_av_sync:
     min_av_sync_mean: 0.42
     min_asd_target_mean: 0.42
@@ -117,6 +119,10 @@ quality_gates:
     min_sliding_sv_cos: 0.52
     min_face_presence_ratio: 0.95
     min_av_sync_mean: 0.55
+    max_abs_av_lag_frames: 3
+    min_face_sharpness_lap_var: 80.0
+    max_mean_yaw_asym: 0.48
+    min_dnsmos_ovrl: 2.20
     min_brouhaha_snr_db: 16.0
 
 dynamic_mixing:
@@ -133,9 +139,11 @@ dynamic_mixing:
   sir_db_range: [-10.0, 15.0]
   snr_db_range: [-5.0, 20.0]
   qs_hard_lip_motion_prob: 0.20  # Strictly QS-only (never QQ!): 20% of QS uses non-vocal/desynced lip motion
-  av_jitter_prob: 0.50
-  av_jitter_max_frames: 3        # +-3 frames (+-120ms @ 25fps) global A/V offset robustness
+  av_jitter_prob: 0.20
+  av_jitter_max_frames: 2        # +-2 frames (+-80ms @ 25fps) global A/V offset robustness
+  piecewise_freeze_prob: 0.05    # Post-lock brief stream freeze (always explicitly labeled OCCLUSION_FREEZE!)
   post_lock_occlusion_prob: 0.65
+  video_degradation_prob: 0.15   # Training-time compound H.264/blur/low-light matching Track A6!
   rir:
     enabled: true
     reverb_target_policy: "preserve_full"  # "preserve_full" (unified natural reverb) | "dereverb_50ms" (ablation)

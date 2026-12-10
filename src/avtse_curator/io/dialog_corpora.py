@@ -9,9 +9,13 @@ Fixes two structural defects of generic directory scanning on dialogue corpora:
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
+import csv
 import hashlib
+import io
+import json
 import math
 from pathlib import Path
 import re
@@ -86,6 +90,8 @@ class CANDORZipDialogAdapter(BaseCorpusAdapter):
         hop_sec: float = 15.0,
         default_session_dur_s: float = 1800.0,
         max_windows_per_video: int | None = 8,
+        prefer_raw_mkv: bool = True,
+        max_cached_videos: int = 4,
         shm_dir: str | Path = "/root/group-shared/voiceprint/work/avtse_engine_staging",
         min_shm_free_mb: int = 1024,
     ) -> None:
@@ -96,17 +102,120 @@ class CANDORZipDialogAdapter(BaseCorpusAdapter):
         self.hop_sec = max(1.5, float(hop_sec))
         self.default_session_dur_s = float(default_session_dur_s)
         self.max_windows_per_video = max_windows_per_video
+        self.prefer_raw_mkv = bool(prefer_raw_mkv)
+        self.max_cached_videos = max(1, int(max_cached_videos))
         self.shm_dir = check_shm_free_space(shm_dir, min_free_mb=min_shm_free_mb)
         self._cache_dir: Path | None = None
         self._cache_lock = threading.Lock()
-        self._materialized: dict[str, Path] = {}
+        self._materialized: OrderedDict[str, Path] = OrderedDict()
+
+    @staticmethod
+    def _parse_candor_conv_metadata(
+        zf: zipfile.ZipFile,
+        conv_id: str,
+        name_set: set[str],
+    ) -> tuple[dict[str, dict[str, object]], float]:
+        """Parse `<conv_id>/metadata.json` for true join offsets, durations & 640x480 raw MKV paths."""
+        meta_member = f"{conv_id}/metadata.json"
+        if meta_member not in name_set:
+            return {}, 0.0
+        try:
+            meta = json.loads(zf.read(meta_member).decode("utf-8", errors="ignore"))
+        except Exception:
+            return {}, 0.0
+        spk_info: dict[str, dict[str, object]] = {}
+        max_start_s = 0.0
+        for spk in meta.get("speakers", []):
+            uid = str(spk.get("user_id", "")).strip().lower()
+            if not uid:
+                continue
+            files = spk.get("files") or []
+            if not files:
+                continue
+            f0 = files[0]
+            st_s = max(0.0, float(f0.get("startTimeOffset", 0.0)) / 1000.0)
+            dur_ms = float(f0.get("duration_video_ms") or f0.get("duration_audio_ms") or 0.0)
+            dur_s = max(0.0, dur_ms / 1000.0)
+            raw_fn = str(f0.get("filename", "")).strip()
+            raw_member = f"{conv_id}/raw/{raw_fn}" if raw_fn else ""
+            if raw_member not in name_set:
+                raw_member = ""
+            max_start_s = max(max_start_s, st_s)
+            spk_info[uid] = {
+                "start_offset_s": st_s,
+                "dur_s": dur_s,
+                "raw_member": raw_member,
+            }
+        # Skip solo lobby waiting period before BOTH participants have joined (+15s warm-up)
+        conv_active_start_s = (max_start_s + 15.0) if max_start_s > 0.0 else 0.0
+        return spk_info, conv_active_start_s
+
+    @staticmethod
+    def _select_transcript_guided_windows(
+        zf: zipfile.ZipFile,
+        conv_id: str,
+        spk_id: str,
+        name_set: set[str],
+        *,
+        conv_active_start_s: float,
+        stream_offset_s: float,
+        stream_dur_s: float,
+        window_sec: float,
+        n_cap: int,
+    ) -> list[tuple[float, float]]:
+        """Use `transcription/transcript_audiophile.csv` to center windows on clean non-overlapping speech turns."""
+        tr_member = f"{conv_id}/transcription/transcript_audiophile.csv"
+        if tr_member not in name_set:
+            return []
+        try:
+            txt = zf.read(tr_member).decode("utf-8", errors="ignore")
+            rows = list(csv.DictReader(io.StringIO(txt)))
+        except Exception:
+            return []
+        # Collect non-overlapping clean speech turns for `spk_id` after both joined
+        candidates: list[tuple[float, float]] = []
+        for r in rows:
+            if str(r.get("speaker", "")).strip().lower() != spk_id:
+                continue
+            if str(r.get("overlap", "")).strip().lower() == "true":
+                continue
+            try:
+                t0 = float(r["start"])
+                t1 = float(r["stop"])
+            except Exception:
+                continue
+            if t0 < conv_active_start_s or (t1 - t0) < 2.4:
+                continue
+            # Convert conversation timestamp -> local stream timestamp (raw MKV starts at stream_offset_s)
+            lt0 = t0 - stream_offset_s
+            lt1 = t1 - stream_offset_s
+            if lt0 < 2.0 or (stream_dur_s > 0.0 and lt1 > stream_dur_s - 2.0):
+                continue
+            # Center a `window_sec` window on the speech turn with ~1.5s pre-context (also harvests State-B listening!)
+            w0 = max(0.0, round(lt0 - 1.5, 3))
+            w1 = round(min(stream_dur_s, w0 + window_sec) if stream_dur_s > 0.0 else (w0 + window_sec), 3)
+            if (w1 - w0) < max(4.0, 0.5 * window_sec):
+                continue
+            # Keep non-overlapping windows spaced at least `window_sec` apart
+            if not candidates or w0 >= candidates[-1][1] + 2.0:
+                candidates.append((w0, w1))
+        if not candidates:
+            return []
+        if len(candidates) <= n_cap:
+            return candidates
+        # Evenly spread selections across the whole 30-min conversation for rich topic & prosody diversity!
+        idxs = [int(round(i * (len(candidates) - 1) / max(1, n_cap - 1))) for i in range(n_cap)]
+        return [candidates[i] for i in sorted(set(idxs))][:n_cap]
 
     def list_items(self, max_items: int | None = None) -> list[CorpusItemSpec]:
         zips = sorted(self.root_dir.rglob("*.zip"))
         specs: list[CorpusItemSpec] = []
         for zp in zips:
             with zipfile.ZipFile(zp, "r") as zf:
-                for member in sorted(zf.namelist()):
+                names = sorted(zf.namelist())
+                name_set = set(names)
+                meta_cache: dict[str, tuple[dict[str, dict[str, object]], float]] = {}
+                for member in names:
                     parts = Path(member).parts
                     if len(parts) < 3 or parts[-2] != "processed" or not member.lower().endswith(".mp4"):
                         continue
@@ -116,19 +225,51 @@ class CANDORZipDialogAdapter(BaseCorpusAdapter):
                         continue
                     conv_id = parts[0]
                     spk_id = stem.lower()
+                    if conv_id not in meta_cache:
+                        meta_cache[conv_id] = self._parse_candor_conv_metadata(zf, conv_id, name_set)
+                    spk_meta_map, conv_active_start_s = meta_cache[conv_id]
+                    sinfo = spk_meta_map.get(spk_id, {})
+                    raw_member = str(sinfo.get("raw_member", "")) if self.prefer_raw_mkv else ""
+                    use_raw = bool(raw_member)
+                    chosen_member = raw_member if use_raw else member
+                    stream_offset_s = float(sinfo.get("start_offset_s", 0.0)) if use_raw else 0.0
+                    stream_dur_s = float(sinfo.get("dur_s", 0.0))
+
                     n_cap = self.max_windows_per_video or int(
-                        max(1, math.ceil(self.default_session_dur_s / self.hop_sec))
+                        max(1, math.ceil((stream_dur_s or self.default_session_dur_s) / self.hop_sec))
                     )
-                    for w_i in range(n_cap):
-                        s0 = round(w_i * self.hop_sec, 3)
-                        s1 = round(s0 + self.window_sec, 3)
+                    windows = self._select_transcript_guided_windows(
+                        zf,
+                        conv_id,
+                        spk_id,
+                        name_set,
+                        conv_active_start_s=conv_active_start_s,
+                        stream_offset_s=stream_offset_s,
+                        stream_dur_s=stream_dur_s,
+                        window_sec=self.window_sec,
+                        n_cap=n_cap,
+                    )
+                    if not windows:
+                        # Fallback when transcript CSV is absent: start right after lobby warm-up
+                        base_s0 = max(0.0, conv_active_start_s - stream_offset_s)
+                        avail_dur = (stream_dur_s - base_s0) if stream_dur_s > base_s0 + self.window_sec else self.default_session_dur_s
+                        n_avail = max(1, int(math.floor(max(self.window_sec, avail_dur) / self.hop_sec)))
+                        n_take = min(n_cap, n_avail)
+                        for w_i in range(n_take):
+                            s0 = round(base_s0 + w_i * self.hop_sec, 3)
+                            s1 = round(s0 + self.window_sec, 3)
+                            if stream_dur_s > 0.0 and s1 > stream_dur_s:
+                                break
+                            windows.append((s0, s1))
+
+                    for w_i, (s0, s1) in enumerate(windows):
                         specs.append(
                             CorpusItemSpec(
                                 corpus_name=self.corpus_name,
                                 item_key=f"{conv_id}__{spk_id}__w{w_i:04d}_{s0:.1f}-{s1:.1f}",
                                 group_id=f"candor:{spk_id}",
                                 speaker_id=spk_id,
-                                video_path=f"{zp}::{member}",
+                                video_path=f"{zp}::{chosen_member}",
                                 audio_path=None,
                                 window_start_sec=s0,
                                 window_end_sec=s1,
@@ -141,14 +282,14 @@ class CANDORZipDialogAdapter(BaseCorpusAdapter):
     @contextmanager
     def open_session(self) -> Iterator[CANDORZipDialogAdapter]:
         self._cache_dir = Path(tempfile.mkdtemp(dir=self.shm_dir, prefix="avtse_candor_"))
-        self._materialized = {}
+        self._materialized = OrderedDict()
         try:
             yield self
         finally:
             if self._cache_dir is not None and self._cache_dir.exists():
                 shutil.rmtree(self._cache_dir, ignore_errors=True)
             self._cache_dir = None
-            self._materialized = {}
+            self._materialized = OrderedDict()
 
     def _materialize_zip_member(self, zip_member_spec: str) -> Path:
         if "::" not in zip_member_spec:
@@ -156,15 +297,21 @@ class CANDORZipDialogAdapter(BaseCorpusAdapter):
         with self._cache_lock:
             existing = self._materialized.get(zip_member_spec)
             if existing is not None and existing.is_file():
+                self._materialized.move_to_end(zip_member_spec)
                 return existing
             zp_str, member = zip_member_spec.split("::", 1)
             work_dir = self._cache_dir
             if work_dir is None:
                 work_dir = Path(tempfile.mkdtemp(dir=self.shm_dir, prefix="avtse_candor_ephem_"))
                 self._cache_dir = work_dir
+            # Evict oldest cached video once LRU limit is reached so staging disk never fills up
+            while len(self._materialized) >= self.max_cached_videos:
+                _, old_p = self._materialized.popitem(last=False)
+                old_p.unlink(missing_ok=True)
             uniq = hashlib.sha256(zip_member_spec.encode("utf-8")).hexdigest()[:12]
-            dst = work_dir / f"{uniq}_{Path(member).stem}.mp4"
-            tmp_dst = work_dir / f".{uniq}_{Path(member).stem}.mp4.tmp"
+            ext = Path(member).suffix.lower() or ".mp4"
+            dst = work_dir / f"{uniq}_{Path(member).stem}{ext}"
+            tmp_dst = work_dir / f".{uniq}_{Path(member).stem}{ext}.tmp"
             with zipfile.ZipFile(zp_str, "r") as zf, zf.open(member, "r") as src, tmp_dst.open("wb") as out:
                 shutil.copyfileobj(src, out, length=1024 * 1024)
             tmp_dst.replace(dst)

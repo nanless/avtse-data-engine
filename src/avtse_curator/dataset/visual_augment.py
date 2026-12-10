@@ -50,8 +50,8 @@ def synthesize_natural_micro_motion_from_closed_frame(
     *,
     rng: np.random.Generator,
 ) -> np.ndarray:
-    """Fallback when no separate `State B` clip exists for a speaker: apply smooth low-frequency
-    head sway (`+-1.8 px`, `+-1.4 deg`), periodic blink darkening, and sensor shot noise so `dV/dt != 0`.
+    """Fallback when no separate `State B` clip exists for a speaker: apply subtle natural breathing
+    sway (`+-0.65 px`, `+-0.45 deg`), genuine periodic eyelid blink, and subtle sensor grain (`dV/dt != 0`).
     """
     if target_len <= 0:
         return np.empty((0, *base_frame_rgb.shape), dtype=np.uint8)
@@ -60,9 +60,29 @@ def synthesize_natural_micro_motion_from_closed_frame(
     t_axis = np.arange(target_len, dtype=np.float64) / 25.0
     ph1 = float(rng.uniform(0, 2 * np.pi))
     ph2 = float(rng.uniform(0, 2 * np.pi))
-    tx = 1.6 * np.sin(2 * np.pi * 0.35 * t_axis + ph1)
-    ty = 1.2 * np.cos(2 * np.pi * 0.28 * t_axis + ph2)
-    ang = 1.3 * np.sin(2 * np.pi * 0.22 * t_axis + 0.5 * ph1)
+    tx = 0.65 * np.sin(2 * np.pi * 0.28 * t_axis + ph1)
+    ty = 0.50 * np.cos(2 * np.pi * 0.22 * t_axis + ph2)
+    ang = 0.45 * np.sin(2 * np.pi * 0.18 * t_axis + 0.5 * ph1)
+
+    # Pre-compute eyelid skin color from upper eyelid / forehead margin for natural 4-frame periodic blinks
+    eyelid_patch = base_frame_rgb[int(0.28 * H) : int(0.36 * H), int(0.26 * W) : int(0.74 * W)].astype(np.float32)
+    lid_col = (
+        np.median(eyelid_patch.reshape(-1, C), axis=0) * 0.86
+        if eyelid_patch.size > 0
+        else np.array([120.0, 95.0, 82.0], dtype=np.float32)[:C]
+    )
+    eye_mask = np.zeros((H, W), dtype=np.float32)
+    ey = int(round(0.42 * H))
+    cv2.ellipse(eye_mask, (int(round(0.34 * W)), ey), (max(3, int(round(0.095 * W))), max(2, int(round(0.042 * H)))), 0, 0, 360, 1.0, -1)
+    cv2.ellipse(eye_mask, (int(round(0.66 * W)), ey), (max(3, int(round(0.095 * W))), max(2, int(round(0.042 * H)))), 0, 0, 360, 1.0, -1)
+    eye_mask = cv2.GaussianBlur(eye_mask, (5, 5), 1.4)[..., None]
+
+    # Schedule natural blinks every 3.0–4.4 seconds (75–110 frames), 4 frames per blink
+    blink_profile = np.zeros(target_len, dtype=np.float32)
+    b_t = int(rng.integers(25, 65))
+    while b_t + 4 < target_len:
+        blink_profile[b_t : b_t + 4] = np.array([0.45, 0.92, 0.80, 0.30], dtype=np.float32)
+        b_t += int(rng.integers(75, 110))
 
     for i in range(target_len):
         M = cv2.getRotationMatrix2D((W * 0.5, H * 0.5), float(ang[i]), 1.0)
@@ -70,9 +90,12 @@ def synthesize_natural_micro_motion_from_closed_frame(
         M[1, 2] += float(ty[i])
         warped = cv2.warpAffine(
             base_frame_rgb, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101
-        )
+        ).astype(np.float32)
+        if blink_profile[i] > 0.0:
+            bm = eye_mask * float(blink_profile[i])
+            warped = (1.0 - bm) * warped + bm * lid_col[None, None, :]
         noise = rng.integers(-2, 3, size=warped.shape, dtype=np.int16)
-        out[i] = np.clip(warped.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+        out[i] = np.clip(np.rint(warped).astype(np.int16) + noise, 0, 255).astype(np.uint8)
     return out
 
 
@@ -226,53 +249,138 @@ def apply_post_lock_occlusion_event(
             out[st:ed] = out[ref_idx : ref_idx + 1]
         return out, 1.0
 
-    if int(occlusion_type) == 3:  # turn_away: progressive yaw foreshortening + lateral exit
-        ramp = max(4, min(10, (ed - st) // 2))
+    if int(occlusion_type) == 3:  # turn_away: symmetrical turn-out -> defocused room hold -> smooth turn-back!
+        span_len = ed - st
+        ramp = max(4, min(10, span_len // 3))
         sign = 1.0 if rng.random() < 0.5 else -1.0
-        bg_col = np.mean(out[max(0, st - 1), : max(2, H // 6), :], axis=(0, 1)).astype(np.float32)
+        # Build realistic defocused room-background canvas from outer edges of reference frame (never a dead brown slab!)
+        ref_f = out[max(0, st - 1)]
+        edge_w = max(8, W // 6)
+        edge_strip = ref_f[:, :edge_w] if sign > 0 else ref_f[:, W - edge_w :]
+        bg_img = cv2.resize(edge_strip, (W, H), interpolation=cv2.INTER_LINEAR)
+        bg_img = cv2.GaussianBlur(bg_img, (21, 21), 8.0).astype(np.float32) * 0.72
         for idx, t in enumerate(range(st, ed)):
-            al = min(1.0, float(idx + 1) / float(ramp))
-            sx = max(0.08, float(np.cos(al * 1.36)))
-            M = np.array([[sx, 0.0, (1.0 - sx) * W * 0.5 + sign * 38.0 * al], [0.0, 1.0, 2.0 * al]], dtype=np.float32)
+            rem = (ed - 1) - t
+            al_in = min(1.0, float(idx + 1) / float(ramp))
+            al_out = min(1.0, float(rem + 1) / float(ramp)) if span_len >= 2 * ramp else 1.0
+            # Smooth cosine ease for natural head turn-out & turn-back (zero 1-frame snap-back!)
+            raw_al = min(al_in, al_out)
+            al = 0.5 * (1.0 - float(np.cos(np.pi * raw_al)))
+            sx = max(0.18, float(np.cos(al * 1.28)))
+            shift_x = sign * 0.42 * W * al
+            M = np.array([[sx, 0.0, (1.0 - sx) * W * 0.5 + shift_x], [0.0, 1.0, 2.5 * al]], dtype=np.float32)
             wp = cv2.warpAffine(out[t], M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
-            fade = max(0.0, 1.0 - al * al)
-            out[t] = np.clip(fade * wp.astype(np.float32) + (1.0 - fade) * (0.35 * bg_col), 0, 255).astype(np.uint8)
+            fg_mask = cv2.warpAffine(
+                np.ones((H, W), dtype=np.float32), M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0
+            )
+            fg_mask = cv2.GaussianBlur(fg_mask, (7, 7), 2.0) * max(0.0, 1.0 - 0.92 * (al**1.8))
+            fg_m3 = fg_mask[..., None]
+            # Subtle natural camera breathing + sensor grain so held turn-away is never frozen L1=0.00
+            bg_shift = int(round(1.2 * np.sin(0.18 * idx)))
+            bg_live = np.roll(bg_img, bg_shift, axis=1) + rng.normal(0.0, 1.2, size=(H, W, 3)).astype(np.float32)
+            out[t] = np.clip(fg_m3 * wp.astype(np.float32) + (1.0 - fg_m3) * bg_live, 0, 255).astype(np.uint8)
         return out, 1.0
-    # Sample realistic occluder texture: skin-hand, charcoal mic, ceramic cup, or pleated mask
+
+    # Render organic contoured occluder (curved hand, foam boom-mic, coffee mug, or contoured mask)
+    # with smooth 4-frame slide-in / slide-out motion & soft drop shadow — NEVER a flat 90° MS-Paint rectangle!
     ref_f = out[max(0, st - 1)]
     cheek = ref_f[int(0.30 * H) : int(0.46 * H), int(0.20 * W) : int(0.40 * W)].astype(np.float32)
     style = int(rng.integers(0, 4))
-    if style == 0 and cheek.size > 0:
-        base_c = np.clip(np.mean(cheek, axis=(0, 1)) * float(rng.uniform(0.70, 0.83)), 25, 235)
-    elif style == 1:
-        base_c = np.array([34.0, 36.0, 40.0], dtype=np.float32)
-    elif style == 2:
-        base_c = rng.uniform(60.0, 210.0, size=3).astype(np.float32)
-    else:
-        base_c = np.array([155.0, 192.0, 224.0], dtype=np.float32)
+    eye_h = int(0.50 * H)
 
-    mask = np.zeros((H, W), dtype=np.float32)
-    if int(occlusion_type) == 2:  # full_occlusion: lower face [0.50H:H, 0.16W:0.84W], eyes [0:0.50H] intact!
-        mask[int(0.50 * H) : H, int(0.16 * W) : int(0.84 * W)] = 1.0
+    # Precompute organic object mask + realistic shaded texture on a canvas of size (H, W)
+    obj_mask = np.zeros((H, W), dtype=np.float32)
+    yy_g, xx_g = np.mgrid[0:H, 0:W].astype(np.float32)
+    side = -1 if rng.random() < 0.5 else 1  # -1=left, +1=right for half_occlusion
+
+    if int(occlusion_type) == 2:  # full_occlusion: lower face covered, eyes [0:0.50H] 100% intact!
+        if style == 0:  # Curved hand/palm covering lower mouth & chin
+            cv2.ellipse(obj_mask, (int(0.50 * W), int(0.84 * H)), (int(0.30 * W), int(0.24 * H)), 0, 0, 360, 1.0, -1)
+            cv2.ellipse(obj_mask, (int(0.34 * W), int(0.68 * H)), (int(0.11 * W), int(0.14 * H)), -14, 0, 360, 1.0, -1)
+            cv2.ellipse(obj_mask, (int(0.50 * W), int(0.66 * H)), (int(0.12 * W), int(0.15 * H)), 0, 0, 360, 1.0, -1)
+            cv2.ellipse(obj_mask, (int(0.66 * W), int(0.68 * H)), (int(0.11 * W), int(0.14 * H)), 14, 0, 360, 1.0, -1)
+            base_c = np.clip(np.mean(cheek, axis=(0, 1)) * float(rng.uniform(0.76, 0.88)), 35, 225) if cheek.size > 0 else np.array([155.0, 122.0, 102.0], dtype=np.float32)
+        elif style == 1:  # Studio oval foam microphone windscreen + diagonal boom stem
+            cv2.ellipse(obj_mask, (int(0.50 * W), int(0.76 * H)), (int(0.28 * W), int(0.22 * H)), 0, 0, 360, 1.0, -1)
+            cv2.line(obj_mask, (int(0.50 * W), int(0.86 * H)), (int(0.12 * W) if side < 0 else int(0.88 * W), H), 1.0, max(5, int(0.08 * W)))
+            base_c = np.array([34.0, 36.0, 40.0], dtype=np.float32)
+        elif style == 2:  # Curved ceramic coffee cup lifted to mouth
+            cv2.ellipse(obj_mask, (int(0.50 * W), int(0.84 * H)), (int(0.31 * W), int(0.28 * H)), 0, 0, 360, 1.0, -1)
+            cv2.rectangle(obj_mask, (int(0.22 * W), int(0.66 * H)), (int(0.78 * W), H), 1.0, -1)
+            base_c = rng.uniform(75.0, 195.0, size=3).astype(np.float32)
+        else:  # Contoured curved medical/cloth face mask (arched nose bridge, curved cheeks!)
+            pts_poly = np.array(
+                [
+                    [int(0.16 * W), int(0.64 * H)],
+                    [int(0.36 * W), int(0.56 * H)],
+                    [int(0.50 * W), int(0.53 * H)],
+                    [int(0.64 * W), int(0.56 * H)],
+                    [int(0.84 * W), int(0.64 * H)],
+                    [int(0.80 * W), int(0.96 * H)],
+                    [int(0.50 * W), H],
+                    [int(0.20 * W), int(0.96 * H)],
+                ],
+                dtype=np.int32,
+            )
+            cv2.fillPoly(obj_mask, [pts_poly], 1.0)
+            base_c = np.array([150.0, 184.0, 212.0], dtype=np.float32) if rng.random() < 0.5 else np.array([48.0, 52.0, 58.0], dtype=np.float32)
         sev = float(rng.uniform(0.90, 0.99))
-    else:  # half_occlusion: 1 of 4 half-mouth planes
-        sub = int(rng.integers(0, 3))
-        if sub == 0:
-            mask[int(0.54 * H) : int(0.95 * H), int(0.18 * W) : int(0.52 * W)] = 1.0
-        elif sub == 1:
-            mask[int(0.54 * H) : int(0.95 * H), int(0.48 * W) : int(0.82 * W)] = 1.0
-        else:
-            mask[int(0.73 * H) : H, int(0.20 * W) : int(0.80 * W)] = 1.0
+    else:  # half_occlusion: strictly cover ONLY left OR right half of mouth (~45-52%), leaving other half visible!
+        cx = int((0.36 if side < 0 else 0.64) * W)
+        if style == 1:  # Angled studio microphone covering one side of lips
+            cv2.ellipse(obj_mask, (cx, int(0.78 * H)), (int(0.17 * W), int(0.15 * H)), -22 * side, 0, 360, 1.0, -1)
+            cv2.line(obj_mask, (cx, int(0.82 * H)), (0 if side < 0 else W, H), 1.0, max(4, int(0.06 * W)))
+            base_c = np.array([34.0, 36.0, 40.0], dtype=np.float32)
+        elif style == 0:  # Hand / fingers resting over one side of mouth/chin
+            cv2.ellipse(obj_mask, (cx, int(0.80 * H)), (int(0.17 * W), int(0.19 * H)), -15 * side, 0, 360, 1.0, -1)
+            cv2.ellipse(obj_mask, (cx - side * int(0.06 * W), int(0.68 * H)), (int(0.08 * W), int(0.11 * H)), -10 * side, 0, 360, 1.0, -1)
+            base_c = np.clip(np.mean(cheek, axis=(0, 1)) * float(rng.uniform(0.76, 0.88)), 35, 225) if cheek.size > 0 else np.array([155.0, 122.0, 102.0], dtype=np.float32)
+        else:  # Tilted mug / forearm edge covering half mouth
+            cv2.ellipse(obj_mask, (cx, int(0.84 * H)), (int(0.19 * W), int(0.21 * H)), -18 * side, 0, 360, 1.0, -1)
+            base_c = rng.uniform(65.0, 180.0, size=3).astype(np.float32)
         sev = float(rng.uniform(0.44, 0.58))
-    alpha = cv2.GaussianBlur(mask, (5, 5), 1.6)[..., None]
-    # Keep upper-face eye region [0 : int(0.50 * H)] 100% unblurred & intact
-    alpha[: int(0.50 * H)] = 0.0
-    yy = np.linspace(0.88, 1.08, H, dtype=np.float32)[:, None, None]
-    tex = np.clip(base_c[None, None, :] * yy, 0, 255)
+
+    # Build cylindrical lighting + subtle fabric/foam/skin micro-texture so it NEVER looks flat
+    x_norm = (xx_g - 0.5 * W) / max(0.35 * W, 1.0)
+    y_norm = (yy_g - 0.72 * H) / max(0.30 * H, 1.0)
+    shade = np.clip(1.06 - 0.16 * (x_norm**2) - 0.14 * np.maximum(0.0, y_norm), 0.65, 1.15)
+    if style == 1:  # Acoustic foam mesh fine speckle
+        grain = rng.normal(0.0, 6.5, size=(H, W, 1)).astype(np.float32)
+    elif style == 3:  # Subtle horizontal mask pleats
+        grain = (6.0 * np.sin(2.0 * np.pi * yy_g / max(8.0, 0.08 * H)))[..., None].astype(np.float32)
+    else:
+        grain = rng.normal(0.0, 3.0, size=(H, W, 1)).astype(np.float32)
+    tex_base = np.clip(base_c[None, None, :] * shade[..., None] + grain, 0.0, 255.0)
+
+    obj_mask[:eye_h] = 0.0
+    alpha_full = cv2.GaussianBlur(obj_mask, (7, 7), 1.8)
+    alpha_full[:eye_h] = 0.0
+    # Soft drop shadow cast just above/beside object on the face (strictly below eye_h!)
+    shadow_full = np.clip(cv2.GaussianBlur(np.roll(obj_mask, -2, axis=0), (9, 9), 2.8) - obj_mask, 0.0, 1.0) * 0.32
+    shadow_full[:eye_h] = 0.0
+
+    span_len = ed - st
+    slide_f = max(2, min(5, span_len // 4)) if span_len >= 8 else 1
     for idx, t in enumerate(range(st, ed)):
-        dx = int(round(1.5 * np.sin(0.25 * idx)))
-        al_t = np.roll(alpha, dx, axis=1)
-        out[t] = np.clip((1.0 - al_t) * out[t].astype(np.float32) + al_t * tex, 0, 255).astype(np.uint8)
+        rem = (ed - 1) - t
+        # Smooth slide-in from bottom & slide-out to bottom (eliminates 1-frame pop-in!)
+        e_in = min(1.0, float(idx + 1) / float(slide_f))
+        e_out = min(1.0, float(rem + 1) / float(slide_f)) if span_len >= 2 * slide_f else 1.0
+        ease = 0.5 * (1.0 - float(np.cos(np.pi * min(e_in, e_out))))
+        dy = int(round((1.0 - ease) * (0.42 * H)))
+        dx = int(round(1.4 * np.sin(0.22 * idx)))
+        M_s = np.array([[1.0, 0.0, float(dx)], [0.0, 1.0, float(dy)]], dtype=np.float32)
+        al_t = cv2.warpAffine(alpha_full, M_s, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+        sh_t = cv2.warpAffine(shadow_full, M_s, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+        tex_t = cv2.warpAffine(tex_base, M_s, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        # Hard-lock upper-face eye region [0 : eye_h] 100% intact!
+        al_t[:eye_h] = 0.0
+        sh_t[:eye_h] = 0.0
+        frame_f = out[t].astype(np.float32) * (1.0 - sh_t[..., None])
+        al3 = al_t[..., None]
+        comp = (1.0 - al3) * frame_f + al3 * tex_t
+        comp[:eye_h] = out[t, :eye_h].astype(np.float32)
+        out[t] = np.clip(comp, 0, 255).astype(np.uint8)
     return out, round(sev, 3)
 
 

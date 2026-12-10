@@ -13,6 +13,7 @@ from collections.abc import Sequence
 import hashlib
 from pathlib import Path
 from typing import Any
+import warnings
 
 import numpy as np
 import scipy.signal as sig
@@ -36,16 +37,30 @@ def _scan_split_files(dirs: Sequence[str | Path], split: str, max_files: int = 8
     out: list[Path] = []
     for d in dirs:
         p = Path(d)
+        # Auto-resolve nested OpenSLR MUSAN archive layout (`.../musan/music` -> `.../musan/musan/music`)
+        if not p.is_dir() and p.parent.is_dir():
+            alt = p.parent / p.parent.name / p.name
+            if alt.is_dir():
+                p = alt
         if not p.is_dir():
+            warnings.warn(f"ThreeLayerNoiseBank: configured noise directory not found: {d}", RuntimeWarning, stacklevel=3)
             continue
+        found_here = 0
         for fp in sorted(p.rglob("*")):
             if not fp.is_file() or fp.suffix.lower() not in _AUDIO_EXTS:
                 continue
             rel = str(fp.relative_to(p))
             if split == "all" or _split_for_path(f"{p.name}/{rel}") == split:
                 out.append(fp)
+                found_here += 1
                 if len(out) >= max_files:
                     return out
+        if found_here == 0:
+            warnings.warn(
+                f"ThreeLayerNoiseBank: 0 audio files found in {p} for split={split!r}",
+                RuntimeWarning,
+                stacklevel=3,
+            )
     return out
 
 
@@ -116,10 +131,15 @@ class ThreeLayerNoiseBank:
         self,
         rng: np.random.Generator,
         n_samples: int,
+        *,
+        bgm_prob_override: float | None = None,
+        burst_prob_override: float | None = None,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Synthesize a 3-layer unit-scaled real interference track plus diagnostic metadata."""
         meta = {"has_real_ambient": False, "num_bursts": 0, "has_bgm": False}
         out = np.zeros(n_samples, dtype=np.float32)
+        eff_burst_prob = self.burst_prob if burst_prob_override is None else float(burst_prob_override)
+        eff_bgm_prob = self.bgm_prob if bgm_prob_override is None else float(bgm_prob_override)
 
         # Layer 1: Stationary / quasi-stationary ambient background bed
         if self.ambient_files:
@@ -136,7 +156,7 @@ class ThreeLayerNoiseBank:
             out += shaped / max(_rms(shaped), 1e-6)
 
         # Layer 2: Non-stationary acoustic event bursts (1-3 bursts of 0.6s-3.0s)
-        if self.burst_files and rng.random() < self.burst_prob:
+        if self.burst_files and rng.random() < eff_burst_prob:
             n_bursts = int(rng.integers(1, 4))
             for _ in range(n_bursts):
                 b_len = min(n_samples, int(rng.integers(int(0.6 * self.sr), max(int(0.7 * self.sr), int(3.0 * self.sr)))))
@@ -151,7 +171,7 @@ class ThreeLayerNoiseBank:
                     meta["num_bursts"] += 1
 
         # Layer 3: Continuous background music / BGM
-        if self.music_files and rng.random() < self.bgm_prob:
+        if self.music_files and rng.random() < eff_bgm_prob:
             fp = self.music_files[int(rng.integers(0, len(self.music_files)))]
             mus = _read_random_segment(fp, n_samples, rng, target_sr=self.sr)
             rm = _rms(mus)

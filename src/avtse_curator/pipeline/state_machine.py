@@ -511,7 +511,8 @@ def _is_clean_gap_bridgeable(
     ovl: np.ndarray, s_sv: np.ndarray | None, cuts: np.ndarray, locked: bool,
 ) -> bool:
     gl = g1 - g0
-    max_g = 12 if not np.all(vis[g0:g1]) else 25
+    # Cap interior silence bridge to <= 12 frames (0.48s) so >0.5s dead silences don't sit inside clean speech turns
+    max_g = 12
     if gl <= 0 or gl > max_g:
         return False
     for t in range(g0, g1):
@@ -536,7 +537,7 @@ def extract_best_cutfree_clean_segment(
     s_sv: np.ndarray | None = None, cut_before_frame: np.ndarray | None = None,
     min_active_clean_frames: int = 30, min_post_cut_span_frames: int = 38,
     max_interior_silence_ratio: float = 0.45, allow_post_lock_occlusion: bool = True,
-    fallback_min_sv: float = 0.0,
+    fallback_min_sv: float = 0.0, shoulder_pad_frames: int = 0,
 ) -> CleanSegmentExtractionResult:
     st = np.asarray(frame_states, dtype=np.int32).reshape(-1)
     T = int(st.size)
@@ -607,10 +608,25 @@ def extract_best_cutfree_clean_segment(
         return round(float(np.min(np.concatenate(cks))), 4) if cks else round(float(fallback_min_sv), 4)
     if best_phs:
         f0, f1 = best_phs[0][0], best_phs[-1][1]
+        # Optional natural onset/decay shoulder padding (prevents mid-syllable hard chops without
+        # mutating raw audio or crossing cuts/overlap/off-screen speaker frames!)
+        pad_n = max(0, int(shoulder_pad_frames))
+        if pad_n > 0:
+            bad_bnd = np.isin(st, [STATE_A_OVERLAP, STATE_B_HARD_STILL, STATE_B_HARD_MOTION]) | (ovl >= 0.20)
+            for _ in range(pad_n):
+                if f0 > 0 and (not cuts[f0]) and vis[f0 - 1] and (not bad_bnd[f0 - 1]):
+                    f0 -= 1
+                else:
+                    break
+            for _ in range(pad_n):
+                if f1 < T and (not cuts[f1]) and vis[f1] and (not bad_bnd[f1]):
+                    f1 += 1
+                else:
+                    break
         spl = f1 - f0
         af = sum(b - a for a, b in best_phs)
         of = int(np.sum(is_occ_clean[f0:f1]))
-        pf = spl - af
+        pf = max(0, spl - af)
         return CleanSegmentExtractionResult(f0, f1, af, of, pf, round(pf / float(max(1, spl)), 4), len(best_phs), _ph_sv(best_phs), f0, T - f1, ncuts, True)
 
     f0 = best_raw_p[0][0] if best_raw_p else 0

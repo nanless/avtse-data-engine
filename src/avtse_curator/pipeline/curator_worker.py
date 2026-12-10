@@ -16,6 +16,7 @@ from pathlib import Path
 import time
 from typing import Any
 
+import cv2
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -48,14 +49,13 @@ from avtse_curator.pipeline.quality_gates import compute_visual_span_gate_metric
 from avtse_curator.pipeline.state_machine import (
     STATE_A_CLEAN,
     STATE_B_HARD_MOTION,
-    STATE_B_HARD_STILL,
     STATE_B_STATIC,
     STATE_C_OCCLUDED,
     compute_two_pass_voiceprint_trajectory,
     extract_best_cutfree_clean_segment,
     run_trimodal_25hz_fsm,
 )
-from avtse_curator.visual.asd_sync import score_multicontext_asd_and_sync
+from avtse_curator.visual.asd_sync import evaluate_span_av_sync, score_multicontext_asd_and_sync
 from avtse_curator.visual.cropper import extract_stabilized_visual_track, occlusion_arrays_to_events
 from avtse_curator.visual.face_tracker import MultiFaceDetector, track_target_and_competitors
 
@@ -142,9 +142,15 @@ def _extract_contiguous_state_b_spans(
     frame_states: np.ndarray,
     face_rgb: np.ndarray,
     *,
+    mar_curve: np.ndarray | None = None,
+    allow_hard_motion: bool = True,
     min_frames: int = 8,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return `(best_static_rgb, best_hard_motion_rgb, best_any_rgb, best_any_states)` without jump-cut splicing."""
+    """Return `(best_static_rgb, best_hard_motion_rgb, best_any_rgb, best_any_states)` strictly contiguous & purified.
+
+    Never mixes `STATE_B_HARD_MOTION` / `STATE_B_HARD_STILL` or wide-open-mouth frames into `best_static_rgb`,
+    and never concatenates non-contiguous jump-cut frames!
+    """
     H, W = face_rgb.shape[1:3] if face_rgb.ndim == 4 else (112, 112)
     empty = np.zeros((0, H, W, 3), dtype=np.uint8)
     empty_st = np.zeros(0, dtype=np.int32)
@@ -165,8 +171,12 @@ def _extract_contiguous_state_b_spans(
                 i += 1
         return bs, be
 
-    m_static = np.isin(st[:T], [STATE_B_STATIC, STATE_B_HARD_STILL])
-    m_motion = st[:T] == STATE_B_HARD_MOTION
+    # Strict pure quiet closed-mouth mask (exclude STATE_B_HARD_* and open-mouth frames!)
+    m_static = st[:T] == STATE_B_STATIC
+    if mar_curve is not None and len(mar_curve) >= T:
+        mar_arr = np.asarray(mar_curve[:T], dtype=np.float32)
+        m_static = m_static & np.isfinite(mar_arr) & (mar_arr <= 0.075)
+    m_motion = (st[:T] == STATE_B_HARD_MOTION) if allow_hard_motion else np.zeros(T, dtype=bool)
     m_any = m_static | m_motion
 
     s0, s1 = _longest_run(m_static)
@@ -175,13 +185,55 @@ def _extract_contiguous_state_b_spans(
 
     static_rgb = face_rgb[s0:s1] if (s1 - s0) >= min_frames else empty
     motion_rgb = face_rgb[m0:m1] if (m1 - m0) >= min_frames else empty
-    if (a1 - a0) >= min_frames:
+    if (s1 - s0) >= min_frames:
+        best_any, best_any_st = face_rgb[s0:s1], st[s0:s1]
+    elif (m1 - m0) >= min_frames:
+        best_any, best_any_st = face_rgb[m0:m1], st[m0:m1]
+    elif (a1 - a0) >= min_frames:
         best_any, best_any_st = face_rgb[a0:a1], st[a0:a1]
-    elif int(np.sum(m_any)) >= min_frames:
-        best_any, best_any_st = face_rgb[:T][m_any], st[:T][m_any]
     else:
         best_any, best_any_st = empty, empty_st
     return static_rgb, motion_rgb, best_any, best_any_st
+
+
+def _estimate_span_visual_quality(
+    face_rgb: np.ndarray,
+    tracked: Any,
+    start_frame: int,
+    end_frame: int,
+) -> tuple[float, float, float]:
+    """Compute `(median_laplacian_var, mean_yaw_asym, dup_frame_frac)` on `[start_frame:end_frame]`."""
+    T = int(len(face_rgb))
+    f0 = max(0, int(start_frame))
+    f1 = min(T, max(f0, int(end_frame)))
+    if f1 <= f0:
+        return 0.0, 0.0, 0.0
+    pres = np.asarray(tracked.target_present[f0:f1], dtype=bool)
+    lap_vals: list[float] = []
+    yaw_vals: list[float] = []
+    step = max(1, (f1 - f0) // 16)
+    for fi in range(f0, f1, step):
+        if not bool(tracked.target_present[fi]):
+            continue
+        gray = cv2.cvtColor(face_rgb[fi], cv2.COLOR_RGB2GRAY)
+        lap_vals.append(float(cv2.Laplacian(gray, cv2.CV_64F).var()))
+        det = tracked.target_detections[fi]
+        if det is not None and det.kps5 is not None and len(det.kps5) >= 3:
+            pts5 = det.kps5
+            ev = pts5[1] - pts5[0]
+            ed = float(np.linalg.norm(ev))
+            if ed > 1e-4:
+                yaw_vals.append(abs(float(np.dot(pts5[2] - 0.5 * (pts5[0] + pts5[1]), ev / ed))) / (0.5 * ed))
+    dup_frac = 0.0
+    sub = face_rgb[f0:f1]
+    if len(sub) >= 4:
+        diffs = np.mean(np.abs(sub[1:].astype(np.float32) - sub[:-1].astype(np.float32)), axis=(1, 2, 3))
+        valid_pairs = pres[1:] & pres[:-1]
+        if np.any(valid_pairs):
+            dup_frac = float(np.mean(diffs[valid_pairs] < 0.35))
+    lap_med = round(float(np.median(lap_vals)), 2) if lap_vals else 0.0
+    yaw_mean = round(float(np.mean(yaw_vals)), 4) if yaw_vals else 0.0
+    return lap_med, yaw_mean, round(dup_frac, 4)
 
 
 class MultiCorpusAVTSECurator:
@@ -386,6 +438,7 @@ class MultiCorpusAVTSECurator:
             s_sv=s_sv_25hz,
             cut_before_frame=tracked.cut_before_frame,
             fallback_min_sv=fsm_res.min_clean_sliding_sv,
+            shoulder_pad_frames=2,
         )
         clean_f0, clean_f1 = seg.start_frame, seg.end_frame
         best_span_frames = seg.span_frames
@@ -394,13 +447,13 @@ class MultiCorpusAVTSECurator:
             eval_audio = clip.audio_16k[clean_f0 * spf : clean_f1 * spf]
             eval_mask = np.isin(fsm_res.frame_states[clean_f0:clean_f1], [STATE_A_CLEAN, STATE_C_OCCLUDED])
             act_v = p_vad_25hz[clean_f0:clean_f1] >= 0.45
-            ovl_ratio = float(np.sum(act_v & (p_ovl_25hz[clean_f0:clean_f1] >= 0.38)) / max(1, int(np.sum(act_v))))
+            ovl_ratio = float(np.sum(act_v & (p_ovl_25hz[clean_f0:clean_f1] >= 0.28)) / max(1, int(np.sum(act_v))))
             ef0, ef1 = clean_f0, clean_f1
         else:
             eval_audio = clip.audio_16k
             eval_mask = np.isin(fsm_res.frame_states, [STATE_A_CLEAN, STATE_C_OCCLUDED])
             act_v = p_vad_25hz >= 0.45
-            ovl_ratio = float(np.sum(act_v & (p_ovl_25hz >= 0.38)) / max(1, int(np.sum(act_v))))
+            ovl_ratio = float(np.sum(act_v & (p_ovl_25hz >= 0.28)) / max(1, int(np.sum(act_v))))
             ef0, ef1 = 0, T
 
         br_snr, br_c50, br_ok = self.brouhaha.score_clip(eval_audio)
@@ -408,6 +461,16 @@ class MultiCorpusAVTSECurator:
             tracked=tracked, asd_sync=asd_sync, p_ovl_25hz=p_ovl_25hz,
             start_frame=ef0, end_frame=ef1, anchor_provided=(anchor_xy_norm is not None), seg_result=seg,
         )
+        lap_med, yaw_mean, dup_frac = _estimate_span_visual_quality(vis_track.face_rgb, tracked, ef0, ef1)
+        v_metrics.face_sharpness_lap_var = lap_med
+        v_metrics.mean_yaw_asym = yaw_mean
+        v_metrics.dup_frame_frac = dup_frac
+        # Re-verify A/V lag strictly inside extracted clean span so long quiet context cannot poison lag!
+        if seg.is_valid and (ef1 - ef0) >= 30 and (ef1 - ef0) < int(0.85 * T):
+            span_lag, span_scorr, _, span_desync = evaluate_span_av_sync(clip.audio_16k, vis_track, ef0, ef1)
+            v_metrics.global_av_lag_frames = span_lag
+            if not span_desync and abs(span_lag) <= 3 and span_scorr >= 0.20:
+                v_metrics.av_desync_detected = False
         dnsmos_admitted_only = bool(self.cfg.get("pipeline.dnsmos_admitted_only", True))
         dns_scores = (
             DNSMOSScores(0.0, 0.0, 0.0, 0.0) if dnsmos_admitted_only else self.dnsmos.score_clip(eval_audio)
@@ -426,13 +489,20 @@ class MultiCorpusAVTSECurator:
             decision.dnsmos_bak = dns_scores.bak
             decision.dnsmos_ovrl = dns_scores.ovrl
             decision.dnsmos_p808 = dns_scores.p808
-        neg_mask = np.isin(
+            min_gold_ovrl = float(gates_cfg.get("tier_gold", {}).get("min_dnsmos_ovrl", 2.20))
+            if decision.tier == "TIER_GOLD" and dns_scores.ovrl > 0.0 and dns_scores.ovrl < min_gold_ovrl:
+                decision.tier = "TIER_SILVER"
+        allow_hm_extract = bool(plat_ok and (not asd_sync.static_lip_voiceover) and (not asd_sync.av_desync_detected))
+        sil_static_rgb, sil_motion_rgb, sil_best_rgb, sil_best_st = _extract_contiguous_state_b_spans(
             fsm_res.frame_states,
-            [STATE_B_STATIC, STATE_B_HARD_STILL, STATE_B_HARD_MOTION],
+            vis_track.face_rgb,
+            mar_curve=vis_track.mar_curve,
+            allow_hard_motion=allow_hm_extract,
+            min_frames=8,
         )
-        neg_b_frames = int(np.sum(neg_mask))
-        has_hard_motion_neg = bool(np.sum(fsm_res.frame_states == STATE_B_HARD_MOTION) >= 5)
-        has_usable_neg_span = bool(neg_b_frames >= 10)
+        neg_b_frames = int(len(sil_static_rgb) + len(sil_motion_rgb))
+        has_hard_motion_neg = bool(len(sil_motion_rgb) >= 8)
+        has_usable_neg_span = bool(len(sil_static_rgb) >= 8 or len(sil_motion_rgb) >= 8)
 
         asset_rel_path: str | None = None
         if save_assets_dir is not None:
@@ -455,9 +525,6 @@ class MultiCorpusAVTSECurator:
                     kps5_norm[ti, :, 0] = det.kps5[:, 0] / W_f
                     kps5_norm[ti, :, 1] = det.kps5[:, 1] / H_f
                     det_scores[ti] = float(det.score)
-            sil_static_rgb, sil_motion_rgb, sil_best_rgb, sil_best_st = _extract_contiguous_state_b_spans(
-                fsm_res.frame_states, vis_track.face_rgb, min_frames=8
-            )
             if decision.tier in ("TIER_GOLD", "TIER_SILVER"):
                 # Hard A/V alignment guard: positive assets MUST come from a verified cut-free span!
                 expected_n = max(0, int(clean_f1 - clean_f0))
@@ -519,19 +586,18 @@ class MultiCorpusAVTSECurator:
                     face_prototype=np.asarray(tracked.target_prototype, dtype=np.float32),
                 )
                 asset_rel_path = str(bl_npz.name)
-            elif has_usable_neg_span:
-                # Save negative-only State-B face clip WITHOUT .target.wav so rejected audio never leaks!
+            elif has_usable_neg_span and len(sil_best_rgb) >= 8:
+                # Save purified contiguous negative-only State-B face clip WITHOUT .target.wav!
                 save_assets_dir.mkdir(parents=True, exist_ok=True)
                 neg_p = save_assets_dir / f"{safe_name}.neg.npz"
-                use_best = len(sil_best_rgb) >= 8
                 _atomic_write_npz(
                     neg_p,
                     is_clean_target=np.array(False),
                     group_id=np.array(resolved_gid),
-                    silent_face_rgb=sil_best_rgb if use_best else vis_track.face_rgb[neg_mask],
+                    silent_face_rgb=sil_best_rgb,
                     silent_static_face_rgb=sil_static_rgb,
                     silent_hard_motion_face_rgb=sil_motion_rgb,
-                    frame_states=sil_best_st if use_best else fsm_res.frame_states[neg_mask],
+                    frame_states=sil_best_st,
                     voiceprint=target_vp,
                     face_prototype=np.asarray(tracked.target_prototype, dtype=np.float32),
                 )

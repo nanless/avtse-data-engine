@@ -382,3 +382,200 @@ def test_phase0_mar_closed_mouth_picker_and_qq_never_injects_hard_lip_motion() -
         ep = ds_qq[k]
         assert int(ep["hard_neg_lip_motion_25hz"].sum().item()) == 0
 
+
+def test_audit_fixes_4state_adherence_strict_qs_hard_neg_and_labeled_freeze() -> None:
+    from avtse_curator.dataset.longform_mixer import REGIME_QS
+    from avtse_curator.dataset.visual_augment import OCCLUSION_FREEZE
+
+    rng = np.random.default_rng(20261211)
+    pool = [
+        CleanSpeechClipItem(
+            f"c_{i}_{j}",
+            f"spk_{i}",
+            rng.integers(50, 200, size=(75, 112, 112, 3), dtype=np.uint8),
+            (rng.standard_normal(75 * 640) * 0.12).astype(np.float32),
+            mar_curve=np.linspace(0.02, 0.30, 75, dtype=np.float32),
+        )
+        for i in range(4)
+        for j in range(2)
+    ]
+    # 1. Exact 4-state adherence & ZERO hidden unlabelled freeze when piecewise_freeze_prob=0.0
+    ds_a1 = LongFormAVTSEDataset(
+        pool,
+        mix_cfg={
+            "target_ratio_ss": 0.42,
+            "target_ratio_sq": 0.23,
+            "target_ratio_qs": 0.23,
+            "target_ratio_qq": 0.12,
+            "interferer_count_probs": [0.0, 0.70, 0.25, 0.05],
+            "qs_hard_lip_motion_prob": 0.0,
+            "av_jitter_prob": 0.0,
+            "piecewise_freeze_prob": 0.0,
+            "post_lock_occlusion_prob": 0.0,
+            "rir": {"enabled": False},
+        },
+        epoch_length=12,
+        fixed_duration_s=16.0,
+        seed=303,
+        mode="eval_deterministic",
+    )
+    ss_list, qs_list = [], []
+    for k in range(12):
+        ep = ds_a1[k]
+        reg = ep["regime_25hz"].numpy()
+        ss_list.append(float(np.mean(reg == 2)))
+        qs_list.append(float(np.mean(reg == 3)))
+        assert int(ep["occlusion_type_25hz"].max().item()) == 0
+    assert float(np.mean(ss_list)) >= 0.34, f"SS collapsed: {np.mean(ss_list):.3f}"
+    assert float(np.mean(qs_list)) >= 0.16, f"QS collapsed: {np.mean(qs_list):.3f}"
+
+    # 2. Hard-neg lip motion MUST NEVER leak into QQ or SS/SQ even when av_jitter_prob=1.0!
+    ds_hn = LongFormAVTSEDataset(
+        pool,
+        mix_cfg={
+            "target_ratio_ss": 0.30,
+            "target_ratio_sq": 0.15,
+            "target_ratio_qs": 0.45,
+            "target_ratio_qq": 0.10,
+            "interferer_count_probs": [0.0, 1.0, 0.0, 0.0],
+            "qs_hard_lip_motion_prob": 1.0,
+            "av_jitter_prob": 1.0,
+            "av_jitter_max_frames": 2,
+            "piecewise_freeze_prob": 1.0,
+            "post_lock_occlusion_prob": 0.0,
+            "rir": {"enabled": False},
+        },
+        epoch_length=6,
+        fixed_duration_s=16.0,
+        seed=404,
+    )
+    total_hn = 0
+    for k in range(6):
+        ep = ds_hn[k]
+        hn = ep["hard_neg_lip_motion_25hz"].numpy()
+        reg = ep["regime_25hz"].numpy()
+        total_hn += int(np.sum(hn))
+        assert int(np.sum(hn & (reg != REGIME_QS))) == 0
+        # Freeze MUST be explicitly labeled OCCLUSION_FREEZE (5)
+        assert int(np.sum(ep["occlusion_type_25hz"].numpy() == OCCLUSION_FREEZE)) >= 4
+    assert total_hn > 50
+
+
+def test_audit_fixes_turn_away_smooth_return_and_a3_occlusion_hits_active_speech() -> None:
+    from avtse_curator.dataset.visual_augment import OCCLUSION_SOURCE_SYNTHETIC, apply_post_lock_occlusion_event
+
+    rng = np.random.default_rng(77)
+    base = np.full((120, 112, 112, 3), 160, dtype=np.uint8)
+    base[:, :, :20] = 60  # Realistic dark room edge
+    out, sev = apply_post_lock_occlusion_event(
+        base, rng, start_frame=20, end_frame=100, occlusion_type=3, occlusion_source=OCCLUSION_SOURCE_SYNTHETIC
+    )
+    assert sev == 1.0
+    # Smooth turn-back ramp eliminates 1-frame snap-back jump (old jump was L1=75!)
+    exit_jump = float(np.mean(np.abs(out[100].astype(np.float32) - out[99].astype(np.float32))))
+    assert exit_jump < 22.0, f"turn_away exit jump too large: {exit_jump:.2f}"
+    # Held turned-away region stays alive with subtle room grain (never frozen L1==0.00!)
+    mid_diff = float(np.mean(np.abs(out[60].astype(np.float32) - out[59].astype(np.float32))))
+    assert mid_diff > 0.2
+
+    # Post-lock occlusion MUST overlap active target speech frames (never 100% empty silence!)
+    pool = [
+        CleanSpeechClipItem(
+            f"c_{i}",
+            f"spk_{i}",
+            rng.integers(50, 200, size=(80, 112, 112, 3), dtype=np.uint8),
+            (rng.standard_normal(80 * 640) * 0.12).astype(np.float32),
+        )
+        for i in range(3)
+    ]
+    ds_occ = LongFormAVTSEDataset(
+        pool,
+        mix_cfg={
+            "post_lock_occlusion_prob": 1.0,
+            "stratify_occlusion_horizons": True,
+            "av_jitter_prob": 0.0,
+            "piecewise_freeze_prob": 0.0,
+            "rir": {"enabled": False},
+        },
+        epoch_length=6,
+        fixed_duration_s=16.0,
+        seed=505,
+    )
+    for k in range(6):
+        ep = ds_occ[k]
+        occ_act = int(np.sum((ep["occlusion_type_25hz"].numpy() > 0) & (ep["target_pvad"].numpy() > 0.5)))
+        assert occ_act >= 10, f"Episode {k} post-lock occlusion missed active speech ({occ_act} frames)"
+
+
+def test_audit_fixes_rir_noise_floor_rt60_beard_occ_and_ffmpeg_mp4_sync(tmp_path: Path) -> None:
+    from avtse_curator.dataset.longform_mixer import load_curated_asset_bundle
+    from avtse_curator.dataset.rir_bank import HybridRIRBank, estimate_rt60_schroeder
+    from avtse_curator.visual.cropper import OCCLUSION_NONE, _detect_crop_lip_occlusion
+    from avtse_curator.viz.html_inspector import encode_synced_mp4_ffmpeg, verify_mp4_audio_sync_ms
+
+    # 1. Dry measured RIR with recording noise floor MUST NOT clamp to 1.500s!
+    rng = np.random.default_rng(13)
+    ir_dry = rng.standard_normal(16000).astype(np.float32) * 0.002  # Realistic RWCP floor noise
+    ir_dry[16] = 1.0
+    ir_dry[17:1600] += (rng.standard_normal(1583) * 0.03 * np.exp(-np.arange(1583) / 350.0)).astype(np.float32)
+    est_dry_rt = estimate_rt60_schroeder(ir_dry, sr=16000)
+    assert est_dry_rt < 0.35, f"Dry noisy RIR falsely inflated RT60={est_dry_rt}s"
+
+    # 2. HybridRIRBank with allow_dry=False & rt60_range_s=(0.45, 0.85) NEVER returns None or dry room!
+    rir_dir = tmp_path / "rirs" / "real_rirs_isotropic_noises"
+    rir_dir.mkdir(parents=True)
+    sf.write(str(rir_dir / "dry_0.wav"), ir_dry, 16000)
+    (rir_dir / "rir_list").write_text("--rir-id 00001 --room-id DRY01 rirs/real_rirs_isotropic_noises/dry_0.wav\n", encoding="utf-8")
+    hb = HybridRIRBank(tmp_path / "rirs", split="all", real_prob=0.80, sim_prob=0.10)
+    for _ in range(10):
+        b = hb.sample_bundle(rng, n_interferers=1, rt60_range_s=(0.45, 0.85), allow_dry=False)
+        assert b is not None and b.rt60_s >= 0.43
+
+    # 3. Beard / chin-shadow lighting drop MUST NOT falsely trigger occlusion!
+    face_beard = np.full((112, 112, 3), [215, 172, 160], dtype=np.uint8)
+    # Textured lower-face beard/shadow (lum ~ 0.45x forehead, std ~ 24)
+    face_beard[58:106, 22:90] = np.clip(
+        np.array([105, 82, 74], dtype=np.float32) + rng.normal(0, 24, size=(48, 68, 3)), 0, 255
+    ).astype(np.uint8)
+    k5 = np.array([[38.3, 46.7], [73.5, 46.5], [56.0, 66.7], [41.5, 87.4], [70.7, 87.2]], dtype=np.float32)
+    ot, _ = _detect_crop_lip_occlusion(face_beard, k5)
+    assert ot == OCCLUSION_NONE
+
+    # 4. load_curated_asset_bundle blocks mixed STATE_B_HARD_MOTION from silent_by_spk & honors dedup quarantine
+    adir = tmp_path / "assets"
+    adir.mkdir()
+    face_ok = np.full((30, 112, 112, 3), 120, dtype=np.uint8)
+    wav_ok = (rng.standard_normal(30 * 640) * 0.1).astype(np.float32)
+    sf.write(str(adir / "c_keep.target.wav"), wav_ok, 16000)
+    np.savez_compressed(str(adir / "c_keep.npz"), is_clean_target=True, group_id="g_raw", face_rgb=face_ok)
+    sf.write(str(adir / "c_drop.target.wav"), wav_ok, 16000)
+    np.savez_compressed(str(adir / "c_drop.npz"), is_clean_target=True, group_id="g_leak", face_rgb=face_ok)
+    # Dirty v2.2 .neg.npz: empty silent_static_face_rgb, non-empty silent_face_rgb & hard_motion -> MUST NOT enter sil_map!
+    np.savez_compressed(
+        str(adir / "c_dirty.neg.npz"),
+        is_clean_target=False,
+        group_id="g_raw",
+        silent_face_rgb=face_ok[:12],
+        silent_static_face_rgb=np.zeros((0, 112, 112, 3), dtype=np.uint8),
+        silent_hard_motion_face_rgb=face_ok[:12],
+    )
+    dm_p = tmp_path / "dedup.json"
+    dm_p.write_text(
+        '{"quarantined_clip_ids": ["c_drop"], "clip_to_cluster_id": {"c_keep": "gspk_000001", "g_raw": "gspk_000001"}}',
+        encoding="utf-8",
+    )
+    pool, sil_map, hm_map = load_curated_asset_bundle(adir, dedup_manifest_path=dm_p)
+    assert [c.clip_id for c in pool] == ["c_keep"]
+    assert pool[0].speaker_group_id == "gspk_000001"
+    assert "gspk_000001" not in sil_map
+    assert len(hm_map.get("gspk_000001", [])) == 1
+
+    # 5. FFmpeg synced MP4 encoding eliminates +64ms AAC priming lag & puts moov before mdat!
+    t_s = np.arange(50 * 640, dtype=np.float32) / 16000.0
+    chirp = (0.25 * np.sin(2.0 * np.pi * (220.0 + 400.0 * t_s) * t_s) * np.hanning(len(t_s))).astype(np.float32)
+    mp4_out = encode_synced_mp4_ffmpeg(rng.integers(40, 200, size=(50, 112, 112, 3), dtype=np.uint8), chirp, tmp_path / "sync.mp4")
+    sync_rep = verify_mp4_audio_sync_ms(mp4_out, chirp)
+    assert sync_rep["moov_first"] is True
+    assert sync_rep["lag_ms"] is not None and abs(float(sync_rep["lag_ms"])) <= 5.0, f"Bad MP4 lag: {sync_rep}"
+
+

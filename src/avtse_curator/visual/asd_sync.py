@@ -76,16 +76,18 @@ def _extract_syllabic_audio(audio_16k: np.ndarray, n_frames: int) -> tuple[np.nd
         d_pos[1:] = np.maximum(0.0, aud_env[1:] - aud_env[:-1])
     aud_mod = _zero_phase_bandpass(aud_env + 0.85 * d_pos, 0.25, 9.0, 25.0)
     l_rms = np.sqrt(np.maximum(ndimage.uniform_filter1d(aud_mod * aud_mod, size=25, mode="nearest"), 0.0))
-    mod_p80 = float(np.percentile(l_rms, 80))
+    # Use P90 on longer windows (>= 100 frames = 4s) so natural 15s dialog with 2-3s speech doesn't collapse mod floor!
+    mod_p_hi = float(np.percentile(l_rms, 90 if n_frames >= 100 else 80))
     e_syll = ndimage.uniform_filter1d(ndimage.maximum_filter1d(aud_env, size=5, mode="nearest"), size=3, mode="nearest")
-    e_sp, e_lo = float(np.percentile(e_syll, 90)), float(np.percentile(aud_env, 8))
-    cap_g = float(np.clip((mod_p80 - 0.030) / 0.040, 0.0, 1.0))
+    e_sp = float(np.percentile(e_syll, 95 if n_frames >= 150 else 90))
+    e_lo = float(np.percentile(aud_env, 8))
+    cap_g = float(np.clip((mod_p_hi - 0.030) / 0.040, 0.0, 1.0))
     e_fl = min(max(e_lo, -4.2), e_sp - 1.15 * cap_g)
     lvl = np.clip((e_syll - e_fl) / max(e_sp - e_fl, 0.75), 0.0, 1.0)
     abs_g = np.clip((e_syll + 3.75) / 0.55, 0.0, 1.0)
     mod_g = np.clip((l_rms - 0.020) / 0.040, 0.0, 1.0)
     aud_act = np.clip(lvl * abs_g * (0.25 + 0.75 * mod_g), 0.0, 1.0)
-    if e_sp < -3.65 or mod_p80 < 0.025:
+    if e_sp < -3.65 or mod_p_hi < 0.025:
         aud_act *= mod_g * abs_g
     return aud_env, aud_mod, aud_act
 
@@ -140,14 +142,17 @@ def _global_multilag_xcorr(
     lags = np.arange(-max_lag, max_lag + 1, dtype=np.int32)
     corrs = np.zeros(lags.shape[0], dtype=np.float64)
     vm = vis_mask.astype(np.float64)
+    # On low-duty-cycle dialog windows with >=15 active speech frames, drop silence weight floor from 0.12 -> 0.02
+    # so 12s of quiet listening never swamps 3s of crisp synchronized speaking!
+    sil_floor = 0.02 if int(np.sum((aud_act > 0.35) & (vm > 0.5))) >= 15 else 0.12
     for idx, lag in enumerate(lags):
         if lag >= 0:
             x, y = lip_mod[: t_len - lag], aud_mod[lag:]
-            w = vm[: t_len - lag] * np.maximum(0.12, aud_act[lag:])
+            w = vm[: t_len - lag] * np.maximum(sil_floor, aud_act[lag:])
         else:
             k = -int(lag)
             x, y = lip_mod[k:], aud_mod[: t_len - k]
-            w = vm[k:] * np.maximum(0.12, aud_act[: t_len - k])
+            w = vm[k:] * np.maximum(sil_floor, aud_act[: t_len - k])
         if x.size < 6 or float(np.sum(w)) < 1e-4:
             continue
         ws = float(np.sum(w)) + 1e-12
@@ -242,15 +247,19 @@ def score_multicontext_asd_and_sync(
     sp_duty = float(np.mean(aud_act > 0.35))
     mean_lip_sp = float(np.mean(lip_act[sp_m])) if np.any(sp_m) else 0.0
 
-    av_desync = bool(sp_duty >= 0.15 and mean_lip_sp >= 0.20 and abs(blag) > 3 and pcorr >= 0.30 and (pcorr - scorr) >= 0.07)
+    av_desync = bool(sp_duty >= 0.10 and int(np.sum(sp_m)) >= 15 and mean_lip_sp >= 0.20 and abs(blag) > 3 and pcorr >= 0.30 and (pcorr - scorr) >= 0.07)
     static_vo = bool(
-        sp_duty >= 0.15
+        sp_duty >= 0.10
+        and int(np.sum(sp_m)) >= 15
         and np.any(pres)
         and not av_desync
         and (
             mean_lip_sp < 0.055
             or (mean_lip_sp < 0.18 and scorr < 0.18)
-            or (int(np.sum(sp_m)) >= 25 and pcorr < 0.22 and scorr < 0.18)
+            # Only flag moving-lip dubbing/voiceover when correlation collapses completely (< 0.06)
+            # OR lip motion is weak (< 0.35), preventing massive false kills of real lag=0 active speakers!
+            or (int(np.sum(sp_m)) >= 25 and mean_lip_sp < 0.35 and pcorr < 0.22 and scorr < 0.18)
+            or (int(np.sum(sp_m)) >= 25 and pcorr < 0.15 and scorr < 0.06)
         )
     )
     p_sync = _sliding_local_sync(lip_mod, aud_mod, aud_act, al_lag, scorr, av_desync or static_vo)
@@ -286,3 +295,32 @@ def score_multicontext_asd_and_sync(
         aud_act=aud_act.astype(np.float32),
         lip_act=lip_act.astype(np.float32),
     )
+
+
+def evaluate_span_av_sync(
+    audio_16k: np.ndarray,
+    visual_track: StabilizedVisualTrack,
+    start_frame: int,
+    end_frame: int,
+) -> tuple[int, float, float, bool]:
+    """Re-verify global lag & sync correlation strictly inside `[start_frame:end_frame]` clean span."""
+    T = int(visual_track.face_rgb.shape[0])
+    f0 = max(0, int(start_frame))
+    f1 = min(T, max(f0, int(end_frame)))
+    n_f = f1 - f0
+    if n_f < 20:
+        return 0, 0.0, 0.0, False
+    spf = 640
+    sub_wav = np.asarray(audio_16k[f0 * spf : f1 * spf], dtype=np.float32)
+    _, aud_mod, aud_act = _extract_syllabic_audio(sub_wav, n_f)
+    lip_mod, lip_act = _extract_lip_kinematics(
+        visual_track.mar_curve[f0:f1],
+        visual_track.mouth_gray[f0:f1] if visual_track.mouth_gray is not None else None,
+    )
+    pres = visual_track.target_present[f0:f1].astype(bool)
+    _, _, blag, _, scorr, pcorr = _global_multilag_xcorr(lip_mod, aud_mod, aud_act, pres)
+    sp_m = (aud_act > 0.35) & pres
+    mean_lip = float(np.mean(lip_act[sp_m])) if np.any(sp_m) else 0.0
+    desync = bool(int(np.sum(sp_m)) >= 15 and mean_lip >= 0.20 and abs(blag) > 3 and pcorr >= 0.30 and (pcorr - scorr) >= 0.07)
+    return int(blag), round(float(scorr), 4), round(float(pcorr), 4), desync
+

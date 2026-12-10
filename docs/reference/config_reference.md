@@ -79,15 +79,15 @@
 | :--- | :--- | :--- |
 | `quality_gates.hpf_cutoff_hz` | `20.0` | 4 阶零相位高通截止频率（Hz） |
 | `quality_gates.stage1_signal.{min_active_speech_sec, min_active_rms_dbfs, max_clipping_ratio, min_eff_bandwidth_hz}` | `1.20, -48.0, 0.0020, 6400.0` | 第 1 级物理信号硬门控 |
-| `quality_gates.stage2_visual.{min_face_presence_ratio, anchor_max_norm_dist}` | `0.85, 0.28` | 第 2 级视觉连续性硬门控 |
+| `quality_gates.stage2_visual.{min_face_presence_ratio, anchor_max_norm_dist, min_face_sharpness_lap_var, max_dup_frame_frac}` | `0.85, 0.28, 25.0, 0.55` | 第 2 级视觉连续性、清晰度（拉普拉斯方差）与有效帧率硬门控 |
 | `quality_gates.stage3_av_sync.{min_av_sync_mean, min_asd_target_mean}` | `0.42, 0.42` | 第 3 级音画同步门控 |
 | `quality_gates.stage4_purity.{max_overlap_ratio, max_boundary_overlap, max_competitor_asd_mean, min_sliding_sv_cos, max_bgm_enr_db, min_hard_snr_db}` | `0.05, 0.38, 0.35, 0.42, -14.0, 5.0` | 第 4 级单人纯净度门控（不拦截自然混响 C50/DNSMOS） |
-| `quality_gates.tier_gold.{min_eff_bandwidth_hz, max_clipping_ratio, max_bgm_enr_db, max_overlap_ratio, min_sliding_sv_cos, min_face_presence_ratio, min_av_sync_mean, min_brouhaha_snr_db}` | `7000.0, 0.0005, -18.0, 0.0, 0.52, 0.95, 0.55, 16.0` | `TIER_GOLD` 8 项高标门槛（要求 `brouhaha_snr_db` 非空） |
+| `quality_gates.tier_gold.{min_eff_bandwidth_hz, max_clipping_ratio, max_bgm_enr_db, max_overlap_ratio, min_sliding_sv_cos, min_face_presence_ratio, min_av_sync_mean, max_abs_av_lag_frames, min_face_sharpness_lap_var, max_mean_yaw_asym, min_dnsmos_ovrl, min_brouhaha_snr_db}` | `7000, 0.0005, -18, 0.0, 0.52, 0.95, 0.55, 3, 80, 0.48, 2.20, 16.0` | `TIER_GOLD` 12 项高标门槛（将低清/侧脸/低 DNSMOS/中低 SNR 干净分流至 `TIER_SILVER`） |
 | `dynamic_mixing.{episode_min_s, episode_max_s, crossfade_ms}` | `15.0, 45.0, 20.0` | 长序列时长区间与拼接半汉宁淡变时长 |
 | `dynamic_mixing.{target_ratio_ss, target_ratio_sq, target_ratio_qs, target_ratio_qq}` | `0.42, 0.23, 0.23, 0.12` | 四态活跃控制目标配比（强制校验和为 1.0 且非负） |
 | `dynamic_mixing.full_ta_episode_prob` | `0.10` | 整段 0% 目标发声（100% TA）纯静音压测序列生成概率 |
 | `dynamic_mixing.interferer_count_probs` | `[0.10, 0.65, 0.20, 0.05]` | `0 / 1 / 2 / 3` 路干扰说话人采样概率 |
 | `dynamic_mixing.{sir_db_range, snr_db_range}` | `[-10.0, 15.0]` / `[-5.0, 20.0]` | 干信比与信噪比随机范围（dB） |
-| `dynamic_mixing.{qs_hard_lip_motion_prob, av_jitter_prob, av_jitter_max_frames, post_lock_occlusion_prob}` | `0.30, 0.50, 3, 0.65` | 硬负例唇动概率、音画微失步概率/最大帧数、锁定后三路径遮挡概率 |
+| `dynamic_mixing.{qs_hard_lip_motion_prob, av_jitter_prob, av_jitter_max_frames, piecewise_freeze_prob, post_lock_occlusion_prob, video_degradation_prob}` | `0.20, 0.20, 2, 0.05, 0.65, 0.15` | 仅限 QS 硬负例唇动、音画微失步、锁定后短冻帧（显式标遮挡）、锁定后遮挡与视频退化概率 |
 | `dynamic_mixing.rir.{enabled, reverb_target_policy, reverb_tail_collar_sec, rt60_range_s, early_reflection_ms, natural_reverb_c50_guard_db}` | `true, "preserve_full", 0.24, [0.15, 0.70], 50.0, 15.0` | 同室 RIR 开关、统一保留自然混响策略、停口余音领、RT60 范围、早期反射参考与防双重混响 C50 门槛 |
 | `loss.{stft_weight, stft_compress_exp, silent_weight, silent_soft_floor, pvad_bce_weight, eps}` | `0.5, 0.3, 0.05, 0.00031622776, 0.20, 1.0e-8` | `SilenceAwareAVTSELoss` 各子项权重、0.3 次幂压缩与 `-35 dB` 软地板 |

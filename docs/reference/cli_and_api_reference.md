@@ -4,7 +4,7 @@
 
 ---
 
-## 一、全部 10 个注册 CLI 命令行工具
+## 一、全部 11 个注册 CLI 命令行工具
 
 | CLI 命令 | 入口模块函数 | 核心用途与关键参数 |
 | :--- | :--- | :--- |
@@ -13,8 +13,9 @@
 | **`avtse-pilot-audit`** | `avtse_curator.cli:main_pilot_audit` | 小样本 GPU 提纯试跑与审计（`--corpus-type`, `--source-path`, `--volume-label`, `--max-clips`, `--device-id`, `--out-dir`, `--save-assets`, `--resume`） |
 | **`avtse-curate-corpus`** | `avtse_curator.cli:main_curate_shard` | 单卡生产分片提纯（支持 `avspeech_conformed`, `directory_tree`, `longform_dialog`, `candor_zip`, `roomreader`, `jsonl_manifest`） |
 | **`avtse-curate-fleet`** | `avtse_curator.cli:main_curate_fleet` | 多卡 `spawn` 隔离多进程并发提纯调度器（`--split`, `--volumes`, `--gpu-ids 0,1`, `--workers-per-gpu 4`, `--cpu-threads 4`, `--out-dir`, `--save-assets`, `--resume`） |
-| **`avtse-inspect-html`** | `avtse_curator.cli:main_inspect_html` | 生成零 CDN 交互式离线 HTML 数据体检与 1/2 键热切换试听报告（`--mode curation\|mixing`, `--parquet`, `--assets-dir`, `--out-html`, `--samples`, `--episode-sec`） |
-| **`avtse-build-benchmark`** | `avtse_curator.cli:main_build_benchmark` | 构建比特可复现 Track A 6 大分桶固化长视频测试基准（`--assets-dir`, `--out-dir`, `--rir-root`, `--ambient-noise-dir`, `--burst-noise-dir`, `--music-dir`, `--scale`, `--seed`） |
+| **`avtse-dedup-speakers`** | `avtse_curator.cli:main_dedup_speakers` | Stage-1.5 跨语料声纹+人脸双模态去重与 Train/Test 防泄漏隔离清单（`--train-assets-dirs`, `--eval-assets-dirs`, `--out-manifest`） |
+| **`avtse-inspect-html`** | `avtse_curator.cli:main_inspect_html` | 生成交互式离线/25fps 外链 HTML 数据体检与 1/2 键热切换试听报告（`--mode curation\|mixing`, `--parquet`, `--assets-dir`, `--out-html`, `--samples`, `--episode-sec`） |
+| **`avtse-build-benchmark`** | `avtse_curator.cli:main_build_benchmark` | 构建比特可复现 Track A 6 大分桶固化长视频测试基准（`--assets-dir`, `--out-dir`, `--dedup-manifest`, `--rir-root`, `--ambient-noise-dir`, `--burst-noise-dir`, `--music-dir`, `--occluder-dir`, `--scale`, `--seed`） |
 | **`avtse-eval-benchmark`** | `avtse_curator.cli:main_eval_benchmark` | 评测模型输出目录（或空参跑原始混音 0 dB 基线）在 Track A 全桶与遮挡分桶指标（`--benchmark-dir`, `--predictions-dir`, `--out-json`） |
 | **`avtse-omni-audit`** | `avtse_curator.cli:main_omni_audit` | 调用本地 vLLM（`WeMM-Video-9B` / `Qwen3-Omni-30B`）或云端（`Qwen3.8-Omni-Flash` / `Gemini`）执行灰区裁判或双盲黄金测试集投票（`--parquet`, `--assets-dir`, `--tiers`, `--primary-url`, `--primary-model`, `--secondary-url`, `--secondary-model`, `--out-json`） |
 | **`avtse-verify-e2e`** | `avtse_curator.cli:main_verify_e2e` | 端到端动态混音 + 视觉桥接 + 损失前反向 + 施密特静音门 + 四态/遮挡评测冒烟验证（`--config`, `--assets-dir`, `--episode-sec`, `--batch-size`） |

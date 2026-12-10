@@ -150,7 +150,7 @@ def main_pilot_audit() -> None:
         volume_label=vol or "pilot",
     )
     suffix = f"_n{args.max_clips}" if args.max_clips else ""
-    shard_label = f"{args.corpus_name}_{vol or 'shard'}{suffix}"
+    shard_label = f"{adapter.corpus_name}_{vol or 'shard'}{suffix}"
     summary = run_adapter_curation(
         cfg,
         adapter,
@@ -391,23 +391,29 @@ def main_inspect_html() -> None:
 def main_build_benchmark() -> None:
     """Build deterministic Track A frozen 6-bucket long-form AV-TSE benchmark."""
     from avtse_curator.benchmark.frozen_builder import BENCHMARK_BUCKETS, build_frozen_longform_benchmark
+    from avtse_curator.dataset.longform_mixer import load_curated_asset_bundle
     from avtse_curator.dataset.noise_bank import ThreeLayerNoiseBank
     from avtse_curator.dataset.rir_bank import HybridRIRBank
+    from avtse_curator.dataset.visual_degradation import AlphaMattingOccluderBank
 
     ap = argparse.ArgumentParser(description="Build frozen bit-reproducible Track A AV-TSE benchmark")
     ap.add_argument("--assets-dir", required=True, help="Curated test-split .npz/.target.wav directory")
     ap.add_argument("--out-dir", required=True, help="Benchmark output directory")
+    ap.add_argument("--dedup-manifest", default=None, help="Optional dedup_manifest.json from avtse-dedup-speakers")
     ap.add_argument("--rir-root", default=None, help="Optional real measured RIR root (uses test split)")
     ap.add_argument("--ambient-noise-dir", default=None)
     ap.add_argument("--burst-noise-dir", default=None)
     ap.add_argument("--music-dir", default=None)
+    ap.add_argument("--occluder-dir", default=None, help="Optional RGBA PNG occluder directory (uses test split)")
     ap.add_argument("--scale", type=float, default=1.0, help="Scale default 600-episode bucket counts (e.g. 0.1 = 60)")
     ap.add_argument("--duration-sec", type=float, default=None, help="Optional uniform episode duration override")
     ap.add_argument("--seed", type=int, default=202601)
     ap.add_argument("--name", default="avtse_bench_v1")
     args = ap.parse_args()
 
-    pool, sil_map = load_curated_asset_pool(args.assets_dir)
+    pool, sil_map, hm_map = load_curated_asset_bundle(
+        args.assets_dir, dedup_manifest_path=args.dedup_manifest
+    )
     if len({c.speaker_group_id for c in pool}) < 2:
         raise SystemExit(f"Need >= 2 distinct speakers in {args.assets_dir} to build benchmark")
 
@@ -420,13 +426,16 @@ def main_build_benchmark() -> None:
             music_dirs=[args.music_dir] if args.music_dir else (),
             split="test",
         )
+    occ_b = AlphaMattingOccluderBank(args.occluder_dir, split="test") if args.occluder_dir else None
     counts = {k: max(1, int(round(v["default_count"] * float(args.scale)))) for k, v in BENCHMARK_BUCKETS.items()}
     card = build_frozen_longform_benchmark(
         pool,
         out_dir=args.out_dir,
         silent_face_by_speaker=sil_map,
+        silent_hard_motion_by_speaker=hm_map,
         rir_bank=rir_b,
         noise_bank=noise_b,
+        occluder_bank=occ_b,
         bucket_counts=counts,
         duration_override_s=args.duration_sec,
         seed=args.seed,
@@ -547,6 +556,45 @@ def main_omni_audit() -> None:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(json.dumps({k: v for k, v in rep.items() if k not in ("verdicts", "consensus_admit", "consensus_reject", "human_review_queue")}, indent=2, ensure_ascii=False))
+
+
+def main_dedup_speakers() -> None:
+    """Run Stage-1.5 bimodal speaker deduplication & train/test quarantine manifest generation."""
+    from avtse_curator.pipeline.speaker_dedup import (
+        cluster_and_quarantine_speaker_leakage,
+        collect_speaker_records_from_assets,
+    )
+
+    ap = argparse.ArgumentParser(description="Stage-1.5 bimodal speaker deduplication & train/test leakage quarantine")
+    ap.add_argument("--train-assets-dirs", nargs="+", required=True, help="One or more curated train asset directories")
+    ap.add_argument("--eval-assets-dirs", nargs="*", default=[], help="Curated val/test asset directories (protected)")
+    ap.add_argument("--out-manifest", required=True, help="Output dedup_manifest.json path")
+    ap.add_argument("--voice-cos-thresh", type=float, default=0.72)
+    ap.add_argument("--face-cos-thresh", type=float, default=0.58)
+    args = ap.parse_args()
+
+    records = []
+    for d in args.train_assets_dirs:
+        records.extend(collect_speaker_records_from_assets(d, split="train"))
+    for d in args.eval_assets_dirs:
+        records.extend(collect_speaker_records_from_assets(d, split="test"))
+    res = cluster_and_quarantine_speaker_leakage(
+        records,
+        voice_cos_thresh=float(args.voice_cos_thresh),
+        face_cos_thresh=float(args.face_cos_thresh),
+    )
+    payload = {
+        "total_records": res.total_records,
+        "num_clusters": res.num_clusters,
+        "train_eval_cluster_overlap": len(res.leaked_clusters),
+        "leaked_clusters": sorted(res.leaked_clusters),
+        "quarantined_clip_ids": sorted(res.quarantined_train_ids),
+        "clip_to_cluster_id": res.cluster_ids,
+    }
+    out_p = Path(args.out_manifest)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(json.dumps({k: v for k, v in payload.items() if k != "clip_to_cluster_id"}, indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

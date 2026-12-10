@@ -43,6 +43,9 @@ class VisualSpanGateMetrics:
     competitor_asd_mean: float = 0.0
     boundary_overlap_max: float = 0.0
     occluded_speech_frames: int = 0
+    face_sharpness_lap_var: float = 200.0
+    mean_yaw_asym: float = 0.0
+    dup_frame_frac: float = 0.0
 
 
 @dataclass
@@ -173,6 +176,10 @@ def evaluate_five_stage_clean_gates(
 
     if vm.face_presence_ratio < float(s2.get("min_face_presence_ratio", 0.85)) or not vm.anchor_matched or vm.anchor_norm_dist > float(s2.get("anchor_max_norm_dist", 0.28)):
         _fail("stage2_visual", "low_face_presence", f"face={vm.face_presence_ratio:.3f},dist={vm.anchor_norm_dist:.3f}")
+    if vm.face_sharpness_lap_var < float(s2.get("min_face_sharpness_lap_var", 25.0)):
+        _fail("stage2_visual", "low_visual_quality", f"lap_var={vm.face_sharpness_lap_var:.1f}")
+    if vm.dup_frame_frac > float(s2.get("max_dup_frame_frac", 0.55)):
+        _fail("stage2_visual", "low_effective_fps", f"dup_frac={vm.dup_frame_frac:.3f}")
 
     if vm.static_lip_voiceover:
         _fail("stage3_av_sync", "static_lip_voiceover", "static_or_broll_lips")
@@ -199,6 +206,8 @@ def evaluate_five_stage_clean_gates(
             "narrowband_audio",
             "cut_error",
             "low_face_presence",
+            "low_visual_quality",
+            "low_effective_fps",
             "static_lip_voiceover",
             "boundary_error",
             "crosstalk_overlap",
@@ -215,6 +224,9 @@ def evaluate_five_stage_clean_gates(
         else:
             tier = "REJECTED"
     else:
+        # Meaningful GOLD vs SILVER stratification (never rejecting on natural reverb,
+        # while routing blurry/extreme-profile/high-lag/low-DNSMOS/moderate-SNR clips to TIER_SILVER!)
+        dns_ok_for_gold = (dns.ovrl <= 0.0) or (dns.ovrl >= float(gc.get("min_dnsmos_ovrl", 2.20)))
         is_gold = (
             eff_bw >= float(gc.get("min_eff_bandwidth_hz", 7000.0))
             and clip_r <= float(gc.get("max_clipping_ratio", 0.0005))
@@ -223,6 +235,10 @@ def evaluate_five_stage_clean_gates(
             and min_sliding_sv_cos >= float(gc.get("min_sliding_sv_cos", 0.52))
             and vm.face_presence_ratio >= float(gc.get("min_face_presence_ratio", 0.95))
             and vm.av_sync_mean >= float(gc.get("min_av_sync_mean", 0.55))
+            and abs(int(vm.global_av_lag_frames)) <= int(gc.get("max_abs_av_lag_frames", 3))
+            and vm.face_sharpness_lap_var >= float(gc.get("min_face_sharpness_lap_var", 80.0))
+            and vm.mean_yaw_asym <= float(gc.get("max_mean_yaw_asym", 0.48))
+            and dns_ok_for_gold
             and (brouhaha_snr_db is not None and brouhaha_snr_db >= float(gc.get("min_brouhaha_snr_db", 16.0)))
         )
         tier = "TIER_GOLD" if is_gold else "TIER_SILVER"

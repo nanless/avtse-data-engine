@@ -98,6 +98,7 @@ def evaluate_longform_avtse_episode(
     regime_25hz: np.ndarray | None = None,
     valid_frames_25hz: int | None = None,
     reverb_tail_collar_25hz: np.ndarray | None = None,
+    hard_neg_lip_motion_25hz: np.ndarray | None = None,
     occlusion_type_25hz: np.ndarray | None = None,
     occlusion_elapsed_sec_25hz: np.ndarray | None = None,
     samples_per_frame: int = 640,
@@ -189,6 +190,30 @@ def evaluate_longform_avtse_episode(
             out["qq_output_power_dbfs"] = round(10.0 * math.log10(float(np.mean(est[qq_s] ** 2)) + 1e-12), 2)
         else:
             out["qq_output_power_dbfs"] = None
+
+        if hard_neg_lip_motion_25hz is not None and len(hard_neg_lip_motion_25hz) >= T_f:
+            hn_m = np.asarray(hard_neg_lip_motion_25hz[:T_f], dtype=bool)
+            hn_qs_f = qs_f & hn_m
+            hn_qs_s = np.repeat(hn_qs_f, spf)
+            if np.sum(hn_qs_s) >= spf:
+                pe_hn = float(np.mean(est[hn_qs_s] ** 2)) + 1e-12
+                pm_hn = float(np.mean(mix[hn_qs_s] ** 2)) + 1e-12
+                out["hard_neg_qs_esr_db"] = round(10.0 * math.log10(pm_hn / pe_hn), 2)
+                _, hn_fer = _windowed_csr_and_fer_runs(
+                    est, mix, hn_qs_f, spf=spf, pass_suppression_db=silence_pass_suppression_db
+                )
+                out["hard_neg_qs_fer"] = hn_fer
+            else:
+                out["hard_neg_qs_esr_db"] = None
+                out["hard_neg_qs_fer"] = None
+            cl_qs_f = qs_f & (~hn_m)
+            if int(np.sum(cl_qs_f)) >= 1:
+                _, cl_fer = _windowed_csr_and_fer_runs(
+                    est, mix, cl_qs_f, spf=spf, pass_suppression_db=silence_pass_suppression_db
+                )
+                out["closed_qs_fer"] = cl_fer
+            else:
+                out["closed_qs_fer"] = None
 
     if occlusion_type_25hz is not None and len(occlusion_type_25hz) >= T_f:
         occ_t = np.asarray(occlusion_type_25hz[:T_f], dtype=np.int64)

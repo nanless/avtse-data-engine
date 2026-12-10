@@ -36,7 +36,7 @@ rir_bank = HybridRIRBank(
 noise_bank = ThreeLayerNoiseBank(
     ambient_dirs=["/root/group-shared/voiceprint/data/noise/DNS5_noise_fullband_vad_filtered"],
     burst_dirs=["/root/group-shared/voiceprint/data/noise/AudioSet_balanced_nohuman"],
-    music_dirs=["/root/group-shared/voiceprint/data/noise/musan/music"],
+    music_dirs=["/root/group-shared/voiceprint/data/noise/musan/musan/music"],
     split="train",
 )
 

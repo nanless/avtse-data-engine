@@ -468,7 +468,8 @@ def _detect_clip_batched_insightface(
             raw_bk[t] = detector.detect_boxes_kps_frame(frames_rgb[t])
             det_indices.append(t)
 
-    # Interpolate skipped single-face frames cleanly when IoU >= 0.55 and cut-free
+    # Interpolate skipped single-face frames cleanly when IoU >= 0.55 and cut-free;
+    # otherwise run SCRFD directly on the skipped frame (eliminates 12.5Hz frame-copy jitter on fast motion/multi-face!)
     for idx_i in range(len(det_indices) - 1):
         t0, t1 = det_indices[idx_i], det_indices[idx_i + 1]
         if t1 - t0 <= 1:
@@ -489,7 +490,7 @@ def _detect_clip_batched_insightface(
                 kp = ((1.0 - alpha) * b0[0][2] + alpha * b1[0][2]).astype(np.float32)
                 raw_bk[t] = [(bx, float(sc), kp)]
             else:
-                raw_bk[t] = list(b0)
+                raw_bk[t] = detector.detect_boxes_kps_frame(frames_rgb[t])
 
     # 2. Select faces needing batched ArcFace (first non-empty frame, cut frames, multi-face, periodic keyframes, jumps)
     arc_requests: list[tuple[int, int, np.ndarray]] = []  # (t, face_idx, kps5)
@@ -604,7 +605,9 @@ def track_target_and_competitors(
     anchor_frame = -1
     anchor_det: FaceDetection | None = None
     anchor_dist = 1.0
-    search_limit = min(T, 25)  # First 1.0s @ 25fps
+    # AVSpeech external CSV anchor applies at clip start (first 1.0s); for unanchored dialog corpora
+    # (CANDOR/RoomReader/VoxCeleb2), scan across the full clip so late webcam entry is still tracked!
+    search_limit = min(T, 25) if valid_anchor is not None else T
     for t in range(search_limit):
         if not all_dets[t]:
             continue
@@ -791,7 +794,16 @@ def detect_visual_cuts_and_jumps(
                 iou_a[t], cj_a[t], sr_a[t], ec_a[t] = float(iou), float(dxy), float(srat), float(cs)
                 if gap == 0:
                     b_jump = bool(dxy > 0.35 or srat > 1.55 or (iou < 0.30 and dxy > 0.22))
-                    e_drop = bool(cs < 0.52 or (cs < 0.68 and (dxy > 0.18 or srat > 1.30 or mad_a[t] > 0.08)))
+                    # Guard against `rec_keyframe_stride=5` false cut errors on static single-camera shots
+                    # where consecutive frames are nearly identical (mad < 0.04, iou >= 0.72, dxy < 0.12):
+                    # only flag an identity swap on a truly static frame if ArcFace similarity crashes (< 0.32).
+                    static_same_box = bool(
+                        mad_a[t] < 0.04 and bh_a[t] < 0.08 and iou >= 0.72 and dxy < 0.12 and srat < 1.20
+                    )
+                    if static_same_box:
+                        e_drop = bool(cs < 0.32)
+                    else:
+                        e_drop = bool(cs < 0.52 or (cs < 0.68 and (dxy > 0.18 or srat > 1.30 or mad_a[t] > 0.08)))
                 elif gap <= 3:
                     al = math.sqrt(gap + 1.0)
                     b_jump = bool(dxy > 0.35 * al or srat > 1.55 * (1.08**gap))
