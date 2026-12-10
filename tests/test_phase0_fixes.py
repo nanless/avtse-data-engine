@@ -622,4 +622,73 @@ def test_audit_fixes_zero_sentence_repetition_with_multi_utterance_speakers() ->
         assert int(ep["target_unique_clips_used"].item()) >= 3
 
 
+def test_audit_fixes_natural_acoustics_spatial_noise_and_zero_qq_qs_visual_jump() -> None:
+    from avtse_curator.dataset.acoustic_scenes import sample_acoustic_scene
+    from avtse_curator.dataset.noise_bank import _passes_acoustic_quality_gate
+    from avtse_curator.dataset.rir_acoustics import sample_shared_room_rirs
+
+    rng = np.random.default_rng(202612)
+    sr = 16000
+    t = np.arange(3 * sr, dtype=np.float32) / sr
+
+    # 1. Noise quality gate MUST reject 4.2kHz screech whistle, clipping & dead silence, while passing warm pink noise
+    whistle = (0.15 * np.sin(2.0 * np.pi * 4200.0 * t)).astype(np.float32)
+    assert _passes_acoustic_quality_gate(whistle, kind="ambient", sr=sr) is False
+    assert _passes_acoustic_quality_gate(whistle, kind="burst", sr=sr) is False
+    assert _passes_acoustic_quality_gate(np.zeros_like(t), kind="ambient", sr=sr) is False
+    # Warm natural brown/pink room noise passes cleanly
+    white = rng.standard_normal(len(t)).astype(np.float32)
+    freqs = np.fft.rfftfreq(len(t), d=1.0 / sr)
+    pink = np.fft.irfft(np.fft.rfft(white) / np.maximum(freqs, 40.0), n=len(t)).astype(np.float32)
+    pink = pink / max(float(np.std(pink)), 1e-6) * 0.05
+    assert _passes_acoustic_quality_gate(pink, kind="ambient", sr=sr) is True
+
+    # 2. Shared room RIR enforces near-field target DRR > far interferer DRR & supplies burst/BGM/diffuse RIRs
+    scene = sample_acoustic_scene(rng, allowed_scenes=["open_office"])
+    bundle = sample_shared_room_rirs(
+        rng, n_interferers=2, rt60_range_s=scene.rt60_range_s,
+        target_dist_range_m=scene.target_dist_range_m, interf_dist_range_m=scene.interf_dist_range_m,
+    )
+    assert bundle.bgm_speaker_rir is not None and len(bundle.burst_rirs) == 2 and bundle.diffuse_late_rir is not None
+    assert bundle.target_drr_db is not None and bundle.target_drr_db > float(np.mean(bundle.interferer_drrs_db)) - 2.0
+
+    # 3. QQ <-> QS visual continuity: no jump-cut when off-screen interferer starts talking during target silence!
+    pool = []
+    for spk_i in range(3):
+        for u_i in range(4):
+            face = np.full((70, 112, 112, 3), 80 + spk_i * 40 + u_i * 5, dtype=np.uint8)
+            sil_a = np.stack([np.full((112, 112, 3), 50 + k, dtype=np.uint8) for k in range(30)], axis=0)
+            sil_b = np.stack([np.full((112, 112, 3), 180 + k, dtype=np.uint8) for k in range(30)], axis=0)
+            pool.append(
+                CleanSpeechClipItem(
+                    f"s{spk_i}_u{u_i}", f"spk_{spk_i}", face,
+                    (rng.standard_normal(70 * 640) * 0.1).astype(np.float32),
+                    silent_static_face_rgb=(sil_a if u_i % 2 == 0 else sil_b),
+                )
+            )
+    ds = LongFormAVTSEDataset(
+        pool,
+        mix_cfg={
+            "qs_hard_lip_motion_prob": 0.0,
+            "av_jitter_prob": 0.0,
+            "piecewise_freeze_prob": 0.0,
+            "post_lock_occlusion_prob": 0.0,
+            "rir": {"enabled": False},
+        },
+        epoch_length=4,
+        fixed_duration_s=16.0,
+        seed=777,
+    )
+    for k in range(4):
+        ep = ds[k]
+        reg = ep["regime_25hz"].numpy()
+        vid = (ep["target_video"].numpy() * 255.0).astype(np.float32)
+        for fi in range(1, len(reg)):
+            # Across any QQ <-> QS transition (both target quiet), frame diff MUST stay smooth (no clip swap jump!)
+            if {int(reg[fi - 1]), int(reg[fi])} == {0, 3}:
+                diff = float(np.mean(np.abs(vid[fi] - vid[fi - 1])))
+                assert diff < 10.0, f"QQ<->QS visual jump detected: diff={diff:.2f} at frame {fi}"
+
+
+
 

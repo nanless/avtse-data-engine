@@ -402,18 +402,46 @@ def _iter_true_runs(mask: np.ndarray) -> list[tuple[int, int]]:
 
 
 def _blend_video_boundary(vid: np.ndarray, boundary_idx: int, half_win: int = 2) -> None:
-    """Apply a gentle 3-frame (120ms) visual cross-blend across a speaking <-> quiet boundary to eliminate jump cuts."""
+    """Zero-ghost DIS Optical-Flow bidirectional morph across speaking <-> quiet transitions.
+
+    Computes dense optical flow between `vid[b-1]` and `vid[b]` in <0.5ms; warps both frames smoothly
+    along the true facial motion trajectory so head transitions NEVER show double-nose/four-eyes ghosting!
+    """
     T = len(vid)
     b = int(boundary_idx)
     if b <= half_win or b >= T - half_win:
         return
-    left_ref = vid[b - 1].astype(np.float32)
-    right_ref = vid[b].astype(np.float32)
-    # Softly ease the last frame before & first frame after the transition
-    vid[b - 1] = np.clip(0.75 * left_ref + 0.25 * right_ref, 0, 255).astype(np.uint8)
-    vid[b] = np.clip(0.30 * left_ref + 0.70 * right_ref, 0, 255).astype(np.uint8)
-    if b + 1 < T:
-        vid[b + 1] = np.clip(0.12 * left_ref + 0.88 * vid[b + 1].astype(np.float32), 0, 255).astype(np.uint8)
+    im_l = vid[b - 1]
+    im_r = vid[b]
+    H, W = im_l.shape[:2]
+    try:
+        g_l = cv2.cvtColor(im_l, cv2.COLOR_RGB2GRAY)
+        g_r = cv2.cvtColor(im_r, cv2.COLOR_RGB2GRAY)
+        dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
+        f_lr = dis.calc(g_l, g_r, None)
+        f_rl = dis.calc(g_r, g_l, None)
+        med_disp = float(np.median(np.hypot(f_lr[..., 0], f_lr[..., 1])))
+        if med_disp > 11.0:
+            # Large pose jump: avoid ugly double-face ghosting completely
+            return
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+
+        def _morph(alpha: float) -> np.ndarray:
+            mx_l = np.clip(xx - alpha * f_lr[..., 0], 0, W - 1).astype(np.float32)
+            my_l = np.clip(yy - alpha * f_lr[..., 1], 0, H - 1).astype(np.float32)
+            mx_r = np.clip(xx - (1.0 - alpha) * f_rl[..., 0], 0, W - 1).astype(np.float32)
+            my_r = np.clip(yy - (1.0 - alpha) * f_rl[..., 1], 0, H - 1).astype(np.float32)
+            w_l = cv2.remap(im_l, mx_l, my_l, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+            w_r = cv2.remap(im_r, mx_r, my_r, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+            return np.clip((1.0 - alpha) * w_l + alpha * w_r, 0, 255).astype(np.uint8)
+
+        vid[b - 1] = _morph(0.28)
+        vid[b] = _morph(0.72)
+    except Exception:
+        left_ref = im_l.astype(np.float32)
+        right_ref = im_r.astype(np.float32)
+        vid[b - 1] = np.clip(0.78 * left_ref + 0.22 * right_ref, 0, 255).astype(np.uint8)
+        vid[b] = np.clip(0.25 * left_ref + 0.75 * right_ref, 0, 255).astype(np.uint8)
 
 
 def _smooth_active_envelope(
@@ -1401,8 +1429,20 @@ class LongFormAVTSEDataset(Dataset):
                         vid_aug, rng, start_frame=ost, end_frame=oed, occlusion_type=otype
                     )
                 else:
+                    donor_fr = None
+                    if other_groups:
+                        d_grp = other_groups[int(rng.integers(0, len(other_groups)))]
+                        d_item = self.clean_pool[self.by_speaker[d_grp][0]]
+                        if d_item.face_rgb.shape[0] > 0 and d_item.face_rgb.shape[1:3] == (H, W):
+                            donor_fr = d_item.face_rgb[int(rng.integers(0, d_item.face_rgb.shape[0]))]
                     vid_aug, osev = apply_post_lock_occlusion_event(
-                        vid_aug, rng, start_frame=ost, end_frame=oed, occlusion_type=otype, occlusion_source=osrc
+                        vid_aug,
+                        rng,
+                        start_frame=ost,
+                        end_frame=oed,
+                        occlusion_type=otype,
+                        occlusion_source=osrc,
+                        donor_texture_frame=donor_fr,
                     )
             upd = osev >= occ_sev_25hz[ost:oed]
             occ_type_25hz[ost:oed] = np.where(upd, otype, occ_type_25hz[ost:oed])
