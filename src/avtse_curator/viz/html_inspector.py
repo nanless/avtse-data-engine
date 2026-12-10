@@ -586,6 +586,7 @@ def build_mixing_inspection_html(
         reg = ep["regime_25hz"].numpy()
         occ_t = ep["occlusion_type_25hz"].numpy()
         occ_el = ep["occlusion_elapsed_sec_25hz"].numpy()
+        hard_neg = ep["hard_neg_lip_motion_25hz"].numpy() if "hard_neg_lip_motion_25hz" in ep else np.zeros(len(reg), dtype=bool)
         used_rir = bool(ep["target_used_synthetic_rir"].item())
         if not used_rir:
             n_skip_rir += 1
@@ -602,8 +603,9 @@ def build_mixing_inspection_html(
         frame_subs = []
         for fi in range(len(reg)):
             rname, _, rdesc = REGIME_ZH[int(reg[fi])]
+            hn_s = " | ⚠️ 故意注入失步假动嘴硬负例（唇音不对拍 → 仍应静音 0.0）" if bool(hard_neg[fi]) else ""
             occ_s = f" | 🙈 {OCC_TYPE_ZH.get(int(occ_t[fi]), '遮挡')} ({occ_el[fi]:.2f}s)" if occ_t[fi] > 0 else ""
-            frame_subs.append(f"<b>{rname}</b>：{rdesc}{occ_s}")
+            frame_subs.append(f"<b>{rname}</b>：{rdesc}{hn_s}{occ_s}")
 
         verdicts = [
             f"{'🟢' if ep_res == 0.0 else '🔴'} <b>静音绝对零真值校验</b>：QS/QQ 区间目标真值最大振幅 = <code>{ep_res:.6f}</code>",

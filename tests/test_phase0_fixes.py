@@ -340,3 +340,45 @@ def test_phase0_bgm_detector_uses_speech_mask_on_pure_instrumental_pause() -> No
     enr_with_mask = estimate_bgm_accompaniment_enr_db(wav, speech_mask_25hz=mask, sr=sr)
     enr_no_mask = estimate_bgm_accompaniment_enr_db(wav, speech_mask_25hz=None, sr=sr)
     assert enr_with_mask > enr_no_mask + 3.0
+
+
+def test_phase0_mar_closed_mouth_picker_and_qq_never_injects_hard_lip_motion() -> None:
+    from avtse_curator.dataset.longform_mixer import _pick_most_closed_mouth_frame
+
+    # Frame 7 has true closed mouth (MAR=0.02) even though frame 2 has lower pixel contrast
+    frames = np.full((10, 112, 112, 3), 120, dtype=np.uint8)
+    frames[7] = 77
+    mar = np.full(10, 0.30, dtype=np.float32)
+    mar[7] = 0.02
+    picked = _pick_most_closed_mouth_frame(frames, mar_curve=mar)
+    assert int(picked[0, 0, 0]) == 77
+
+    # Pure QQ episodes (0 interferers) MUST NEVER inject desynced speaking-lip hard negatives!
+    rng = np.random.default_rng(17)
+    pool = [
+        CleanSpeechClipItem(
+            f"spk_{i}",
+            f"spk_{i}",
+            rng.integers(40, 200, size=(75, 112, 112, 3), dtype=np.uint8),
+            (rng.standard_normal(75 * 640) * 0.1).astype(np.float32),
+            mar_curve=np.linspace(0.02, 0.35, 75, dtype=np.float32),
+        )
+        for i in range(2)
+    ]
+    ds_qq = LongFormAVTSEDataset(
+        pool,
+        mix_cfg={
+            "interferer_count_probs": [1.0, 0.0, 0.0, 0.0],
+            "qs_hard_lip_motion_prob": 1.0,
+            "av_jitter_prob": 0.0,
+            "post_lock_occlusion_prob": 0.0,
+            "rir": {"enabled": False},
+        },
+        epoch_length=4,
+        fixed_duration_s=10.0,
+        seed=99,
+    )
+    for k in range(4):
+        ep = ds_qq[k]
+        assert int(ep["hard_neg_lip_motion_25hz"].sum().item()) == 0
+

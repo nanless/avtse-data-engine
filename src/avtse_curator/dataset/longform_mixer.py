@@ -66,6 +66,7 @@ class CleanSpeechClipItem:
     silent_static_face_rgb: np.ndarray | None = None
     silent_hard_motion_face_rgb: np.ndarray | None = None
     face_prototype: np.ndarray | None = None
+    mar_curve: np.ndarray | None = None
 
 
 def load_curated_asset_pool(
@@ -160,6 +161,11 @@ def load_curated_asset_pool(
                 if "face_prototype" in data
                 else None
             )
+            mar_c = (
+                np.asarray(data["mar_curve"], dtype=np.float32)
+                if ("mar_curve" in data and len(data["mar_curve"]) >= len(face))
+                else None
+            )
             pool.append(
                 CleanSpeechClipItem(
                     clip_id=npz_p.stem,
@@ -173,6 +179,7 @@ def load_curated_asset_pool(
                     silent_static_face_rgb=sil_static,
                     silent_hard_motion_face_rgb=sil_motion,
                     face_prototype=f_proto,
+                    mar_curve=mar_c[: len(face)] if mar_c is not None else None,
                 )
             )
     return pool, silent_by_spk
@@ -214,11 +221,20 @@ def _sample_pink_or_babble_noise(rng: np.random.Generator, n_samples: int, noise
     return shaped * 0.02
 
 
-def _pick_most_closed_mouth_frame(face_rgb: np.ndarray) -> np.ndarray:
-    """Pick the frame with lowest inner-mouth contrast (most closed mouth) from a speaker's clip."""
+def _pick_most_closed_mouth_frame(
+    face_rgb: np.ndarray,
+    mar_curve: np.ndarray | None = None,
+) -> np.ndarray:
+    """Pick the truly closed-mouth frame using exact `2d106det` `mar_curve` when available (else mouth contrast)."""
     T, H, W = face_rgb.shape[:3]
     if T <= 1:
         return face_rgb[0]
+    if mar_curve is not None and len(mar_curve) >= T:
+        m = np.asarray(mar_curve[:T], dtype=np.float32)
+        finite = np.isfinite(m) & (m >= 0.0)
+        if np.any(finite):
+            safe_m = np.where(finite, m, np.inf)
+            return face_rgb[int(np.argmin(safe_m))]
     y0, y1 = int(0.66 * H), int(0.86 * H)
     x0, x1 = int(0.36 * W), int(0.64 * W)
     mouth_box = face_rgb[:, y0:y1, x0:x1].astype(np.float32).mean(axis=-1)
@@ -354,6 +370,29 @@ class LongFormAVTSEDataset(Dataset):
     def __len__(self) -> int:
         return self.epoch_length
 
+    def _pick_best_closed_frame_for_speaker(
+        self, tar_grp: str, anchor_item: CleanSpeechClipItem
+    ) -> np.ndarray:
+        """Select the strictly lowest-MAR (most closed-mouth) frame across all clips of `tar_grp`."""
+        best_frame: np.ndarray | None = None
+        best_mar = float("inf")
+        for idx in self.by_speaker.get(tar_grp, ()):
+            it = self.clean_pool[idx]
+            if it.face_rgb.shape[1:3] != anchor_item.face_rgb.shape[1:3]:
+                continue
+            if it.mar_curve is not None and len(it.mar_curve) >= len(it.face_rgb):
+                m = np.asarray(it.mar_curve[: len(it.face_rgb)], dtype=np.float32)
+                finite = np.isfinite(m) & (m >= 0.0)
+                if np.any(finite):
+                    safe_m = np.where(finite, m, np.inf)
+                    bi = int(np.argmin(safe_m))
+                    if float(safe_m[bi]) < best_mar:
+                        best_mar = float(safe_m[bi])
+                        best_frame = it.face_rgb[bi]
+        if best_frame is not None:
+            return best_frame
+        return _pick_most_closed_mouth_frame(anchor_item.face_rgb, anchor_item.mar_curve)
+
     def _build_silent_visual_span(
         self,
         tar_grp: str,
@@ -388,8 +427,8 @@ class LongFormAVTSEDataset(Dataset):
             if cand.shape[1:3] == anchor_item.face_rgb.shape[1:3]:
                 return palindrome_loop_frames(cand, n_frames)
 
-        # Identity-preserving fallback: pick target speaker's own most-closed-mouth frame + natural micro-sway
-        closed_frame = _pick_most_closed_mouth_frame(anchor_item.face_rgb)
+        # Identity-preserving fallback: pick target speaker's own true lowest-MAR closed-mouth frame + micro-sway
+        closed_frame = self._pick_best_closed_frame_for_speaker(tar_grp, anchor_item)
         return synthesize_natural_micro_motion_from_closed_frame(closed_frame, n_frames, rng=rng)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
@@ -432,8 +471,10 @@ class LongFormAVTSEDataset(Dataset):
         occ_type_25hz = np.zeros(total_frames, dtype=np.int64)
         occ_src_25hz = np.zeros(total_frames, dtype=np.int64)
         occ_sev_25hz = np.zeros(total_frames, dtype=np.float32)
+        hard_neg_lip_25hz = np.zeros(total_frames, dtype=bool)
+        quiet_spans: list[tuple[int, int]] = []
         turn_c50s: list[float] = []
-        hard_neg_prob = float(self.cfg.get("qs_hard_lip_motion_prob", 0.30))
+        hard_neg_prob = float(self.cfg.get("qs_hard_lip_motion_prob", 0.20))
         fade_ms = float(self.cfg.get("crossfade_ms", 20.0))
 
         full_ta_prob = float(self.cfg.get("full_ta_episode_prob", 0.0))
@@ -445,10 +486,7 @@ class LongFormAVTSEDataset(Dataset):
             while cursor_f < total_frames:
                 rem_f = total_frames - cursor_f
                 sil_f = min(rem_f, int(rng.integers(50, 175)))
-                use_hard_lip = bool(rng.random() < hard_neg_prob)
-                target_video[cursor_f : cursor_f + sil_f] = self._build_silent_visual_span(
-                    tar_grp, anchor_item, sil_f, rng, inject_hard_lip_motion=use_hard_lip
-                )
+                quiet_spans.append((cursor_f, cursor_f + sil_f))
                 cursor_f += sil_f
         else:
             active_budget = max(25, int(round(total_frames * p_tar_duty)))
@@ -495,10 +533,7 @@ class LongFormAVTSEDataset(Dataset):
                     sil_f = min(rem_f, int(rng.integers(lo_sil, hi_sil + 1)))
                     if sil_f <= 0:
                         break
-                    use_hard_lip = bool(rng.random() < hard_neg_prob)
-                    target_video[cursor_f : cursor_f + sil_f] = self._build_silent_visual_span(
-                        tar_grp, anchor_item, sil_f, rng, inject_hard_lip_motion=use_hard_lip
-                    )
+                    quiet_spans.append((cursor_f, cursor_f + sil_f))
                     cursor_f += sil_f
                     quiet_used += sil_f
                     is_speaking_turn = (active_used < active_budget) or (quiet_used >= quiet_budget)
@@ -647,15 +682,30 @@ class LongFormAVTSEDataset(Dataset):
         regime_25hz[(~tar_act) & interf_active_25hz] = REGIME_QS
         regime_25hz[(~tar_act) & (~interf_active_25hz)] = REGIME_QQ
 
+        # Populate silent visual spans AFTER interferers are placed so hard-negative lip motion
+        # fires STRICTLY on genuine QS turns (interferer actively talking) and NEVER on QQ silence!
+        for q0, q1 in quiet_spans:
+            sil_f = q1 - q0
+            if sil_f <= 0:
+                continue
+            is_genuine_qs = float(np.mean(interf_active_25hz[q0:q1])) >= 0.50
+            use_hard_lip = bool(is_genuine_qs and hard_neg_prob > 0.0 and rng.random() < hard_neg_prob)
+            target_video[q0:q1] = self._build_silent_visual_span(
+                tar_grp, anchor_item, sil_f, rng, inject_hard_lip_motion=use_hard_lip
+            )
+            if use_hard_lip:
+                hard_neg_lip_25hz[q0:q1] = True
+
         vid_aug = target_video
         if rng.random() < float(self.cfg.get("av_jitter_prob", 0.50)):
             max_jf = int(self.cfg.get("av_jitter_max_frames", 3))
             jf = int(rng.integers(-max_jf, max_jf + 1))
             vid_aug = apply_global_av_micro_jitter(vid_aug, jf)
-            # Synchronize real occlusion metadata with visual micro-jitter shift!
+            # Synchronize real occlusion & hard-negative metadata with visual micro-jitter shift!
             occ_type_25hz = shift_1d_edge(occ_type_25hz, jf)
             occ_src_25hz = shift_1d_edge(occ_src_25hz, jf)
             occ_sev_25hz = shift_1d_edge(occ_sev_25hz, jf)
+            hard_neg_lip_25hz = shift_1d_edge(hard_neg_lip_25hz, jf)
 
         if rng.random() < 0.20:
             vid_aug, frz_mask = apply_piecewise_freeze_with_mask(vid_aug, rng)
@@ -733,6 +783,7 @@ class LongFormAVTSEDataset(Dataset):
             "target_pvad": torch.from_numpy(np.ascontiguousarray(target_pvad, dtype=np.float32)),
             "regime_25hz": torch.from_numpy(regime_25hz),
             "reverb_tail_collar_25hz": torch.from_numpy(reverb_tail_collar_25hz),
+            "hard_neg_lip_motion_25hz": torch.from_numpy(hard_neg_lip_25hz),
             "visual_occluded_25hz": torch.from_numpy(occ_mask),
             "occlusion_type_25hz": torch.from_numpy(occ_type_25hz),
             "occlusion_source_25hz": torch.from_numpy(occ_src_25hz),
@@ -755,6 +806,7 @@ def collate_avtse_batch(batch: Sequence[Mapping[str, Any]]) -> dict[str, torch.T
     pvad_b = torch.zeros((B, max_frames), dtype=torch.float32)
     reg_b = torch.zeros((B, max_frames), dtype=torch.long)
     collar_b = torch.zeros((B, max_frames), dtype=torch.bool)
+    hard_neg_b = torch.zeros((B, max_frames), dtype=torch.bool)
     occ_b = torch.zeros((B, max_frames), dtype=torch.bool)
     otype_b = torch.zeros((B, max_frames), dtype=torch.long)
     osrc_b = torch.zeros((B, max_frames), dtype=torch.long)
@@ -773,6 +825,8 @@ def collate_avtse_batch(batch: Sequence[Mapping[str, Any]]) -> dict[str, torch.T
         reg_b[i, :tf] = item["regime_25hz"]
         if "reverb_tail_collar_25hz" in item:
             collar_b[i, :tf] = item["reverb_tail_collar_25hz"]
+        if "hard_neg_lip_motion_25hz" in item:
+            hard_neg_b[i, :tf] = item["hard_neg_lip_motion_25hz"]
         occ_b[i, :tf] = item["visual_occluded_25hz"]
         if "occlusion_type_25hz" in item:
             otype_b[i, :tf] = item["occlusion_type_25hz"]
@@ -794,6 +848,7 @@ def collate_avtse_batch(batch: Sequence[Mapping[str, Any]]) -> dict[str, torch.T
         "target_pvad": pvad_b,
         "regime_25hz": reg_b,
         "reverb_tail_collar_25hz": collar_b,
+        "hard_neg_lip_motion_25hz": hard_neg_b,
         "visual_occluded_25hz": occ_b,
         "occlusion_type_25hz": otype_b,
         "occlusion_source_25hz": osrc_b,
