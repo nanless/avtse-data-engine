@@ -1,495 +1,550 @@
-# avtse-data-engine
+# avtse-data-engine（v2.1.0 技术白皮书与主架构文档）
 
-**面向长视频音视频目标说话人提取与语音分离（Long-Form AV-TSE / AVSS）的跨数据集多模态数据提纯、三模态 25Hz 状态仲裁、全脸-唇部双流桥接与四态动态声学重混引擎**
+**面向长视频静音抑制与锁定后遮挡抗性音视频目标说话人提取（Long-Form AV-TSE / AVSS）的多语料零漂移流式提纯、25Hz 三模态联合状态仲裁、自然混响无损准入、全脸-唇部双流桥接与四态动态声学重混引擎**
 
-- **Python**: `3.10+`
-- **Core Runtime**: `PyTorch 2.4+ (CUDA 12.x)` · `ONNXRuntime-GPU (CUDAExecutionProvider)` · `InsightFace (SCRFD + ArcFace + 2d106det)` · `PyAV` · `Pyroomacoustics` · `PyArrow (Zstd)`
-- **Author**: `nanless`
-- **License**: `Apache-2.0`
+- **当前管线版本**：`2.1.0`（`pipeline.version = "2.1.0"`，分片完结回执强制写入 40 位 Git `engine_commit_hash` 与 `engine_git_dirty`）
+- **Python 与核心运行时**：`Python >= 3.10` · `PyTorch >= 2.1 / 2.4+ (CUDA 12.x)` · `ONNXRuntime-GPU (CUDAExecutionProvider)` · `InsightFace (SCRFD + ArcFace + 2d106det)` · `PyAV` · `Pyroomacoustics` · `PyArrow (Zstd)`
+- **回归测试基线**：`14` 个测试文件 · **`58` 项 `pytest` 单元测试与双卡 A800 冷存储集成验证**
+- **作者与许可协议**：`nanless` · `Apache-2.0`
 
-`avtse-data-engine` 是一套专为**长时连续视频音视频目标说话人语音分离/提取（Long-Form Audio-Visual Target Speaker Extraction, AV-TSE）**构建的工业级跨语料离线数据提纯与在线动态声学重混引擎。系统原生支持 **AVSpeech（冷库免解压 `.tar` 流式直读）**、**VoxCeleb2**、**VoxBlink2**、**LRS2 / LRS3**、**MuAViC**、**CANDOR**、**RoomReader**、**UniTalk-ASD**、**Real-World-AVSE** 以及任意自定义长对话目录或 JSONL 多模态清单。
+## 章节导航目录
 
-本引擎严格服务于长视频静音抑制型 AV-TSE 的核心物理契约：
-- **输入**：长时连续完整视频流（提取并对齐目标说话人视觉轨迹） + 完整带噪/混响/多人重叠混合音频流 $x_{\text{mix}}(t)$；
-- **有声段输出（`SQ / SS`）**：**仅当目标说话人真实发声说话时**，无损提取该目标说话人的唯一纯净干声（直达声 + 前 `50 ms` 早期反射，彻底剥离其他所有同框/画外说话人、环境噪声、背景音乐 BGM 与晚期混响）；
-- **静默段输出（`QS / QQ`）**：**当目标说话人未发声说话时**（包括闭嘴倾听、点头附和、微笑、咀嚼、抿嘴等非发声唇动，哪怕此时背景存在高能量旁人说话或强噪声），**必须将输出彻底压制归零（输出严格静音）**。
+1. [项目定位、物理契约与 `v2.1.0` 核心架构演进总览](#1-项目定位物理契约与-v210-核心架构演进总览)
+2. [野生多模态语料与传统 AVSR 管线的六大结构冲突（含 `v1.0` 消声室过拒误区对比）](#2-野生多模态语料与传统-avsr-管线的六大结构冲突含-v10-消声室过拒误区对比)
+3. [全链路系统架构图（纯中文 Mermaid 流程图与信号/张量流拓扑图）](#3-全链路系统架构图纯中文-mermaid-流程图与信号张量流拓扑图)
+4. [核心数学原理与算法体系（12 大模块源码级推导）](#4-核心数学原理与算法体系12-大模块源码级推导)
+5. [仓库完整目录树与逐文件源码详解（含全部 14 个测试文件矩阵）](#5-仓库完整目录树与逐文件源码详解含全部-14-个测试文件矩阵)
+6. [全量 YAML 配置参数逐项字典（与 `configs/*.yaml` 100% 对齐）](#6-全量-yaml-配置参数逐项字典与-configsyaml-100-对齐)
+7. [环境部署、模型权重绑定与 5 大 CLI 命令及审计脚本参考手册](#7-环境部署模型权重绑定与-5-大-cli-命令及审计脚本参考手册)
+8. [输出资产物理隔离协议、`.done.json` 溯源契约与 48 列 Parquet 全字典](#8-输出资产物理隔离协议donejson-溯源契约与-48-列-parquet-全字典)
+9. [与下游训练框架（`avtse-trainer`）的双流桥接、混响守卫与遮挡元数据对接指南](#9-与下游训练框架avtse-trainer的双流桥接混响守卫与遮挡元数据对接指南)
+10. [双卡 A800 服务器（`dev_a800_2gpus`）性能基准、实测留存率演进总表与 58 项测试回归指南](#10-双卡-a800-服务器dev_a800_2gpus性能基准实测留存率演进总表与-58-项测试回归指南)
+11. [已知物理与工程边界限制及 16 个 `v2.1.0` 深度技术问答（FAQ）](#11-已知物理与工程边界限制及-16-个-v210-深度技术问答faq)
+12. [`docs/01` 至 `docs/06` 六篇深度专题技术白皮书导读索引](#12-docs01-至-docs06-六篇深度专题技术白皮书导读索引)
 
+## 1. 项目定位、物理契约与 `v2.1.0` 核心架构演进总览
 
-## `v2.1.0` 核心升级摘要（自然混响保留口径 · 三路径唇部遮挡 · 实测留存率溯源）
+### 1.1 项目定位与支持语料生态
 
-- **自然混响完全接受，严禁仅因混响/房间反射拒收或篡改波形**：目标语音真值不必须是消声室干声，带自然房间混响的目标语音更贴近真实评测条件；`quality_gates.py` 不再因 `brouhaha_c50_db` 或受混响影响的 `DNSMOS` 拒收样本，且彻底废除谱掩码波形修改（`used_phase_mask_purifier=False`）。在线混音内置 **防双重混响门（`natural_reverb_c50_guard_db = 15.0 dB`）**，对原片已带自然混响的样本自动跳过合成 RIR 二次卷积。
-- **目标锁定后唇部遮挡三路径构造（`full_occlusion` / `half_occlusion` / `turn_away` / `visual_dropout`）**：覆盖真实遮挡挖掘（`real_curated`）、合成物理遮挡物（`synthetic_occluder`，全遮挡保留上半脸眼部区以区分黑屏与物理遮挡）及视觉流中断（`visual_dropout`），并按锁定后 `0–2s`、`2–5s`、`>5s` 分层扩充。
-- **版本与引擎 Commit Hash 强溯源 + 100% 实测留存率入档**：`<shard>.done.json` 强制写入 `pipeline_version: "2.1.0"`、`engine_commit_hash` 与 `engine_git_dirty`；冷存储真实 `AVSpeech` 历次实测留存率（`v1.0.0` 初版 `0/600 = 0.00%`、`v1.0.0-patched` `205/1000 = 20.50%` [`train 153/750=20.40%, test 52/250=20.80%`]、`v2.0.0` 300 条全量审计 `79/300 = 26.33%`、`v2.1.0` 30 条小样本冒烟复核 `12/30 = 40.00%` [小样本统计意义有限]）及逐级拒绝分布详见 [`docs/06_V2_ROOT_CAUSE_FIXES_OCCLUSION_AND_RETENTION_AUDIT.md`](docs/06_V2_ROOT_CAUSE_FIXES_OCCLUSION_AND_RETENTION_AUDIT.md)。
+`avtse-data-engine` 是专为**长时连续视频音视频目标说话人提取与语音分离（Long-Form Audio-Visual Target Speaker Extraction, AV-TSE）**构建的工业级离线多模态数据提纯与在线动态声学重混引擎。系统通过统一的插件化只读语料适配器协议，将异构野生与对话多模态数据集纳入同一套 `25.0 fps / 16,000 Hz`（`1 帧严格对应 640 个音频采样点`）的零漂移物理时钟之下，原生支持：
 
-## 目录（Table of Contents）
+- **大规模野生单/多人切片语料**：**AVSpeech**（支持 161 卷冷存储 `.tar` 归档基于字节偏移 `os.pread()` 的免解压流式直读与 262 万行官方 CSV 锚点绑定）、**VoxCeleb2**、**VoxBlink2**、**LRS2 / LRS3**、**MuAViC**、**Mandarin-AVSR**、**WildVSR**；
+- **长时多方自然对话与远场评测语料**：**CANDOR**（30 分钟以上双人自然对话与真实闭嘴倾听话轮）、**RoomReader**（多方房间对话）、**MISP**、**UniTalk-ASD**、**Real-World-AVSE**、**AVCocktail**；
+- **强时标非人声干扰与任意私有清单**：**AudioSet-Strong** 背景噪声池以及任意携带 `[window_start_sec, window_end_sec]` 子窗口与可选 `(face_x, face_y)` 首帧归一化坐标的自定义 `JSONL` 多模态清单。
 
-1. [为什么传统野生数据集与 AVSR 预处理管线会导致 AV-TSE 彻底失效？](#1-为什么传统野生数据集与-avsr-预处理管线会导致-av-tse-彻底失效)
-2. [系统整体架构总览](#2-系统整体架构总览)
-3. [核心数学原理与算法推导](#3-核心数学原理与算法推导)
-4. [全模块逐文件功能详解](#4-全模块逐文件功能详解)
-5. [全量 YAML 配置参数逐项字典（Every Parameter Explained）](#5-全量-yaml-配置参数逐项字典every-parameter-explained)
-6. [Conda 环境安装与模型权重绑定](#6-conda-环境安装与模型权重绑定)
-7. [跨数据集离线提纯与在线训练接入实战指南](#7-跨数据集离线提纯与在线训练接入实战指南)
-8. [输出资产协议与 38 列 Zstd Parquet Schema](#8-输出资产协议与-38-列-zstd-parquet-schema)
-9. [双 A800 服务器（`dev_a800_2gpus`）测试、性能与实测基准](#9-双-a800-服务器dev_a800_2gpus测试性能与实测基准)
-10. [已知物理与工程限制（Known Limitations）](#10-已知物理与工程限制known-limitations)
-11. [深度高频问答（Exhaustive FAQ）](#11-深度高频问答exhaustive-faq)
-12. [深度技术文档索引](#12-深度技术文档索引)
+### 1.2 长视频静音抑制与锁定后遮挡抗性的三大物理契约
 
-## 1. 为什么传统野生数据集与 AVSR 预处理管线会导致 AV-TSE 彻底失效？
+真实会议、访谈、直播与智能眼镜中的长时连续视频流（`15s ~ 60s+`）与实验室 `3s` 全重叠干声基准存在本质差异。`avtse-data-engine` 全链路严格围绕以下三大物理契约构建监督信号：
 
-主流唇读与音视频语音识别（AVSR，如 `Auto-AVSR`、`AV-HuBERT`、`MMS-LLaMA`、`Whisper-Flamingo`）对 AVSpeech / VoxCeleb2 的标准预处理产物与长视频静音抑制型 AV-TSE 存在 **6 项根本性结构冲突**：
+1. **有声话轮高保真目标提取契约（`SQ` / `SS` 区间）**：输入连续视频流与完整混合音频 $x_{\text{mix}}(t)$，**仅当目标说话人真实发声说话时**，提取该目标说话人的唯一纯净人声（彻底剥离同框与画外竞争说话人、环境底噪及多音背景音乐 BGM）。自 `v2.1.0` 起明确声学物理口径：**目标语音真值不必须是消声室干声，带自然房间混响与早期/晚期房间反射的单人真实语音完全接受**；仅当原片为高清晰度干声（`brouhaha_c50_db >= 15.0 dB`）并叠加在线合成房间脉冲响应（RIR）时，监督真值定义为直达声加前 `50 ms` 早期反射。
+2. **目标锁定后唇部遮挡持续追踪契约（Post-Lock Occlusion Resilience）**：当模型在话轮前段通过 `>= 0.32s ~ 2.0s` 无遮挡可见发声完成目标声纹与跨模态特征锁定（`t >= t_lock`）后，即便目标说话人遭遇**手掌/麦克风/水杯/口罩半遮挡（`half_occlusion`）**、**下半脸完全遮挡但双眼可见（`full_occlusion`）**、**大幅偏航转身离开画面（`turn_away`）**或**摄像头掉帧/黑屏冻帧（`visual_dropout`）**（持续跨度覆盖 `0.64–2.0s` 短时、`2.0–5.04s` 中时乃至 `5.2–10.0s` 跨句长时遮挡），监督真值依然保持目标说话人的连续语音不中断，驱动下游分离网络无缝切换至锚定声纹记忆完成提取。
+3. **非发声话轮严格零输出静音抑制契约（`QS` / `QQ` 区间）**：**当目标说话人未发声说话时**——无论其处于闭嘴安静倾听、点头附和、微笑、咀嚼、抿嘴等**非发声唇部运动（Non-Vocal Lip Motion）**，且无论此时背景中存在多么高能量的旁人高声讲话或突发噪声——目标监督真值恒等于精确数字零 $y_{\text{target}}(t) \equiv 0.0$，严禁发生恒开声道串音泄漏或窗口独立归一化底噪放大。
 
-| 审计维度 | 传统 AVSR 预处理管线产物 | 长视频静音抑制型 AV-TSE 物理需求 | 直接混用引发的模型退化症状 |
+### 1.3 `v2.1.0` 核心架构演进总览
+
+相较早期 `v1.0` 原型，`v2.1.0` 基于双卡 NVIDIA A800 服务器（`dev_a800_2gpus`）对真实冷存储 `AVSpeech` 分片的逐样本声学与视觉根因审计，完成了从离线门控、在线混音到评测守卫的系统性重构：
+
+- **自然房间混响完全接受，零波形篡改（`used_phase_mask_purifier = False`）**：彻底废除 `v1.0` 对 `brouhaha_c50_db` 及受混响严重惩罚的 `DNSMOS (SIG / BAK / OVRL)` 的拒收门槛（这两组指标在 `v2.1.0` 中仅作为只读声学元数据写入 Parquet 与 `.npz`），并彻底停用 `TIER_SILVER` 维纳谱掩码波形修改器——所有准入的 `TIER_GOLD` 与 `TIER_SILVER` 样本均为仅经 `20 Hz` 4 阶零相位巴特沃斯高通滤波消直流后的 **100% 原始采样波形与原始瞬时相位**。
+- **混响免疫型 VAD/重叠池化、双尺度宏岛声纹与音节调制全局锁相**：修复 `10ms -> 25Hz` 重叠池化因单人房间反射引发的伪重叠误报（先按说话人槽位做 `4×10ms` 均值再取第 2 大槽位加 `3-tap` 中值滤波）；引入无静音稀释的双尺度有声宏岛声纹轨迹与 `[0.25, 9.0] Hz` 音节调制包络 `±15` 帧（`±600 ms`）全局互相关锁相；结合 SWIPE 人声基频梳状抵消多音伴奏检测器，实现四级真缺陷精准拦截。
+- **防双重混响门（Double-Reverb RIR Guard）**：在线 `LongFormAVTSEDataset` 自动读取 `.npz` 持久化的 `brouhaha_c50_db`；当目标原片已含显著自然房间混响（中位 $C_{50} < 15.0\text{ dB}$）时，自动跳过合成 3D 鞋盒房间 RIR 卷积（`target_used_synthetic_rir = False`），根绝“自然重混响叠加合成重混响”的双重声学失真。
+- **目标锁定后三路径唇部遮挡构造与护眼几何约束**：统一离线真实遮挡挖掘（`real_curated`）、在线合成物理遮挡物（`synthetic_occluder`，在 `full_occlusion` 与 `half_occlusion` 中严格执行 `alpha[:int(0.50*H)] = 0.0` 保护上半脸双眼区域 `100%` 清晰不模糊，使模型区分物理挡嘴与整帧黑屏）以及视觉流中断（`visual_dropout`），并按锁定后 `0.64–2.0s`、`2.0–5.04s`、`5.2–10.0s (>5s)` 三档分层采样。
+- **全零静音估计 `-30.0 dB` `SI-SDR` 防虚高评测守卫**：在 `losses/metrics.py::compute_si_sdr_db` 中对全零或极低能量估计输出（`sh_energy <= max(1e-12, 1e-10 * s_energy)`）强制返回 `-30.0 dB`，彻底封堵旧式 `(0 + eps) / (0 + eps) = 0.0 dB` 在负信干比混合音频（如 `-3.5 dB`）上骗取 `+3.5 dB` 虚假正 `SI-SDRi` 增益的评测漏洞。
+- **分片版本与 Git Commit Hash 强溯源契约**：每个分片完结回执 `<shard_label>.done.json` 强制写入 `pipeline_version: "2.1.0"`、40 位 `engine_commit_hash`、`engine_git_dirty` 与 `parquet_sha256`；`--resume` 续跑时自动使任何版本不匹配的旧版回执失效重算。
+
+## 2. 野生多模态语料与传统 AVSR 管线的六大结构冲突（含 `v1.0` 消声室过拒误区对比）
+
+主流唇读与音视频语音识别（AVSR，如 `Auto-AVSR`、`AV-HuBERT`、`MMS-LLaMA`、`Whisper-Flamingo`）的预处理数据无法直接用于长视频静音抑制型 AV-TSE；与此同时，早期 `v1.0` 数据提纯管线因盲目照搬消声室语音增强门槛，又陷入了大面积误杀真实自然混响样本的另一极端。下表系统对比三者在六大核心维度上的结构性差异：
+
+| 审计维度 | 传统野生语料 / AVSR 预处理管线 | `v1.0` 初版消声室过拒误区 | `v2.1.0` 真实物理契约与根因修复方案 |
 | :--- | :--- | :--- | :--- |
-| **1. 目标身份锁定** | 忽略官方起始锚点 `(face_x, face_y)`，逐帧盲取最大框 `max(w+h)` | 首帧坐标锚定 + 二状态 Viterbi 全局防跳变解码 + 同框竞争脸保留 | 双人访谈镜头频繁发生**身份串人跳变（Track Swap）** |
-| **2. 视觉视野与桥接** | 仅存 `96×96`（输入 `88×88` 灰度）局部嘴唇；12 帧单向均值滤波滞后 `240 ms` | 存 `112×112` 零相位刚性对齐全脸 RGB，GPU 原位零开销派生 `88×88` `AV-HuBERT` 唇部流 | 仅存嘴唇丢失下颌协同发音、点头倾听负例与遮挡先验；仅喂全脸进 `AV-HuBERT` 则唇部分辨率坍缩 4 倍 |
-| **3. 静音负例占比** | 经 Whisper 非空文本过滤，**100% 持续说话短句，0% 目标闭嘴反例** | 每条长序列必须包含 **~35% 目标静默区间（`23% QS + 12% QQ`）** | 模型退化为“恒开声道”：目标人一闭嘴，立刻漏出高能量旁人语音（高误提取率 `FER`） |
-| **4. 干声真值纯净度** | 原样保留野生 `16 kHz` 音轨（仅卡 `17 dB` 伪信噪比，含垫乐、礼堂混响与画外插话） | 零重叠、零 BGM（`ENR <= -22 dB`）、单人无串音目标语音（**完全接受带自然房间混响与反射的真实语音，绝不因混响拒收**） | 垫乐与混响污染回归真值 $y_{\text{gt}}$，模型学会主动保噪与漏音 |
-| **5. 伪真值相位陷阱** | 用生成式声码器（HiFi-GAN / VoiceFixer / Sidon）重写波形充当伪真值 | 100% 原始只读波形（`TIER_GOLD`）或 100% 保原始 STFT 相位的实值谱掩码（`TIER_SILVER`） | 声码器重写瞬时相位导致高频清擦音（`4~8 kHz`）在 `SI-SDR` / 复数谱损失下相消发闷 |
-| **6. 序列尺度与损失** | `3~12 s` 孤立短句 + 窗口级 `RMS / LayerNorm` + 标准尺度不变 `SI-SDR` | `15s~60s` 多轮连续流 + `normalize_audio: false` + 带 `-35 dB` 软地板的尺度敏感静音感知损失 | 标准 `SI-SDR` 在零真值区间触发 `0/0` 与 $\log(0)$ 梯度爆炸；滑窗独立归一化把 `-70 dB` 底噪放大成爆音 |
+| **1. 目标身份追踪与镜头切分** | 忽略官方 `(face_x, face_y)` 首帧锚点，逐帧盲取最大框 `max(w+h)`；跨镜头硬切直接做 12 帧单向平滑（滞后 `240 ms`） | Savitzky-Golay 滤波跨越镜头硬切边界，导致切镜前后人脸框发生幽灵拖影漂移；未隔离句间呼吸停顿与首尾串音 | 首段 `<= 0.28` 锚点锁定 + Viterbi 防跳变解码 + 同框竞争脸保留；`detect_visual_cuts_and_jumps` 检出硬切后在无切镜段内做分段零相位上脸刚性防抖，并桥接安静呼吸停顿与锁定后 `STATE_C_OCCLUDED` 独白 |
+| **2. 视觉视野与锁定后唇部遮挡** | 仅存 `96×96`（输入 `88×88` 灰度）局部嘴唇框，一旦说话人转身或手持麦克风挡嘴即丢弃片段 | 缺少结构化遮挡标注；合成高斯模糊遮挡边缘向眼部渗漏 2 行像素，缺少 `>5s` 长时锁定后遮挡样本 | 落盘 `112×112` 刚性对齐全脸 RGB，GPU 原位零开销派生 `88×88` `AV-HuBERT` 唇部流；构建 `real_curated` + `synthetic_occluder`（严格钳位 `alpha[:int(0.50*H)]=0` 护眼）+ `visual_dropout` 三路径分层遮挡（覆盖至 `5.2–10.0s`） |
+| **3. 静音反例与非发声唇动分布** | 经 ASR 非空文本过滤，**100% 持续说话短句，0% 目标闭嘴倾听反例**，模型退化为“恒开声道”（高 `FER`） | 若跨说话人随机拼接静默人脸会制造“换脸=静音”的身份跳变捷径 | 每条 `15s–45s` 训练序列按 `SS 42% / SQ 23% / QS 23% / QQ 12%` 组装 `~35%` 目标静默区间；严格锁定**同一说话人** `State-B` 乒乓回放或最闭嘴帧生理微动，并在 `30%` `QS` 注入同人反序失步唇动硬负例 |
+| **4. 房间混响口径与伴奏检测** | 仅靠单通道伪信噪比（`17 dB`）粗筛，画外插话、B-roll 配音与强背景音乐 100% 穿透混入真值 | 盲卡 `C50 >= 12/18 dB` 与 `DNSMOS BAK >= 3.80/4.10`，把 **93.67%（`74/79`）** 带真实房间反射的优质单人语音误杀；2D 中值滤波把长元音泛音误判为 BGM；帧内 max 池化把混响反射放大为伪重叠 | **自然房间混响 100% 接受，绝不因 `C50` 或 `DNSMOS` 拒收**；采用 `4×10ms` 槽位均值+中值混响免疫重叠池化与 SWIPE 基频梳状抵消多音 BGM 检测器；在线混音由 `C50 < 15.0 dB` 防双重混响门自动跳过二次 RIR 卷积 |
+| **5. 波形相位完整性与分级准则** | 部分管线使用生成式声码器（`HiFi-GAN` / `VoiceFixer` / `Sidon`）重写波形充当伪真值，破坏高频瞬时相位 | 对 `TIER_SILVER` 施加维纳谱掩码修改原始波形幅度，削弱自然混响尾音并破坏输入-真值线性传递一致性 | **彻底停用一切波形净化修改（`used_phase_mask_purifier` 恒为 `False`）**；`TIER_GOLD` 与 `TIER_SILVER` 均为 `20 Hz` 零相位高通后的 **100% 原始采样波形**，仅按频宽、信噪比、同步度与在场率无损分级 |
+| **6. 能量尺度、损失与评测守卫** | 句级 `RMS / LayerNorm` 独立归一化 + 尺度不变 `SI-SDR`，在零真值段除零崩溃，静音微弱残差被放大 `60 dB` | 旧式 `compute_si_sdr_db` 在全零静音输出时因 `(0+eps)/(0+eps)=0 dB` 在负信干比输入下产生虚假正 `SI-SDRi` | 全局锁死 `normalize_audio: false`；训练采用 `AMP` 安全 `FP32` 保护的 `SilenceAwareAVTSELoss`（尺度敏感 SDR + `0.3` 次幂压缩复数谱 + `-35 dB` 软地板静音惩罚）；评测对全零/极微能量输出强制返回 `-30.0 dB` 守卫下界 |
 
-## 2. 系统整体架构总览
+## 3. 全链路系统架构图（纯中文 Mermaid 流程图与信号/张量流拓扑图）
 
-```text
-┌──────────────────────────────────────────────────────────────────────────────────────────┐
-│                     PART A: OFFLINE MULTI-CORPUS GPU CURATION ENGINE                     │
-│                                                                                          │
-│  [Read-Only Media Sources]                                                               │
-│   ├── AVSpeech conformed (161 .tar vols, 2.01M pairs) ─► os.pread() ─► project staging   │
-│   ├── VoxCeleb2 / VoxBlink2 / LRS3 / MuAViC           ─► DirectoryVideoCorpusAdapter     │
-│   └── CANDOR / RoomReader / UniTalk / Real-World-AVSE ─► LongFormDialog / JSONL Adapter  │
-│                                │                                                         │
-│                                ▼  Exact PTS Lock: 25.0 fps + 16,000 Hz (1 frame = 640)   │
-│  [1. Visual Tracking & Crop]   CSV Anchor (face_x,face_y) + 2-State Viterbi Anti-Swap    │
-│                                + Zero-Phase Savitzky-Golay Rigid 5-Pt Upper-Face 112x112 │
-│                                + Empirically Calibrated 2d106det Inner/Outer Lip MAR     │
-│                                │                                                         │
-│                                ▼                                                         │
-│  [2. 25Hz Tri-Modal FSM]       Spatial Explaining-Away ASD P_asd(t)                      │
-│                                + Vectorized 21-Lag ([-400ms,+400ms]) Phase-Lock P_sync(t)│
-│                                + Nemotron-3 10ms 8-Spk Overlap + 2-Pass ReDimNet2 SV     │
-│       ├──► Best Clean Span [f0:f1] (100% STATE_A_CLEAN)                                  │
-│       │       └──► [3. 5-Stage Clean Vocal Funnel]                                       │
-│       │               ├─ TIER_GOLD   (.npz + .target.wav, 100% Raw HPF Waveform)         │
-│       │               └─ TIER_SILVER (.npz + .target.wav, Zero-Phase Mask, SV_cos>=0.85) │
-│       └──► Voiceprint-Vetoed Negatives (STATE_B_STATIC + STATE_B_HARD_MOTION, ±120ms     │
-│            Guard Collar Eroded) ──► Isolated .neg.npz (is_clean_target=False, NO .wav!)  │
-└──────────────────────────────────────────────────────────────────────────────────────────┘
-                                              │
-                                              ▼
-┌──────────────────────────────────────────────────────────────────────────────────────────┐
-│           PART B: ONLINE 15s–60s 4-STATE DYNAMIC MIXING & DUAL-STREAM BRIDGE             │
-│                                                                                          │
-│  • Multi-Turn 4-State Episode Assembly (SS 42% / SQ 23% / QS 23% / QQ 12%):              │
-│      - Same-Speaker Identity-Locked Palindrome Silent Faces (Zero Cross-Speaker Splice!) │
-│      - 30% Non-Vocal Lip-Motion Hard Negatives during QS + ±3f Global A/V Micro-Jitter   │
-│      - Orthogonal Lower-Face Occlusion & Packet-Freeze-Catchup across Active & Silent    │
-│  • Bounded-Delay (<=2.0ms) Shared-Room 3D ShoeBox RIR Convolution:                       │
-│      - Mixture x_mix = h_full * s_tar + Σ h_k * s_int,k + noise                          │
-│      - Target  y_gt  = SmoothEnv(M_active) · (h_early[0:50ms] * s_tar), ||h_early||_2=1  │
-│  • Zero-Overhead On-GPU Dual-Stream Visual Bridge (face_lip_bridge.py):                  │
-│      - 112x112 Full-Face RGB ──► Full-Face Kinematics & Occlusion Visibility Prior       │
-│      - In-Place Slice y=[57:112], x=[28:84] ──► 88x88 Grayscale AV-HuBERT Normalized Lip │
-│  • AMP-Safe SilenceAwareAVTSELoss + 160ms Plosive-Hold Schmitt Silence Gate              │
-└──────────────────────────────────────────────────────────────────────────────────────────┘
+### 3.1 离线多语料提纯与在线四态动态重混全链路流程图
+
+```mermaid
+flowchart TD
+    subgraph S1["第一阶段：离线多语料零漂移 GPU 提纯引擎 (MultiCorpusAVTSECurator)"]
+        A1["只读多模态数据源<br/>AVSpeech 冷库 161 卷 .tar (os.pread 免解压直读)<br/>VoxCeleb2 / LRS3 / CANDOR / RoomReader / JSONL"] --> A2["零漂移物理时钟解码器<br/>PyAV PTS 最近邻栅格映射 (25.0 fps / 16000 Hz)<br/>容器起始偏移补偿 (1 帧 = 640 采样点, 项目持久暂存区周转)"]
+        A2 --> A3["锚点锁定多人脸追踪与硬切检测<br/>InsightFace 三模块 (SCRFD + ArcFace + 2d106det)<br/>首帧锚点锁定 + Viterbi 防串人解码 + YCrCb/巴氏硬切检测"]
+        A3 --> A4["分段零相位刚性防抖与真实遮挡挖掘<br/>无切镜段内 Savitzky-Golay (9 帧 2 阶) 上脸平滑<br/>112x112 全脸 RGB 裁剪 + 2d106det 唇动 MAR + 四象限遮挡分类"]
+        A2 --> A5["混响免疫声学前端与双尺度声纹自举<br/>Nemotron-3 10ms 8 槽均值+中值池化至 25Hz VAD/Overlap<br/>ReDimNet2-Plus 无静音稀释有声宏岛声纹轨迹 (30f 基线 + 15f 否决)"]
+        A4 --> A6["抗混响音节调制锁相与空间排他 ASD<br/>150-3800Hz 语音频带 + 0.25-9.0Hz 音节包络<br/>全局 ±15 帧 (±600ms) 互相关锁相 + 同框竞争脸抑制"]
+        A5 --> A7["25Hz 三模态 8 态联合仲裁状态机 (FSM)<br/>声纹一票否决 (S_sv < 0.34) 捕获非发声唇动硬负例<br/>±3 帧 (±120ms) 发音预备保护领 + 无切镜多短语与锁定后遮挡段提取"]
+        A6 --> A7
+        A7 --> A8["四级真缺陷准入漏斗 (自然混响 100% 接受 / 零波形篡改)<br/>第1级信号: 静音/过短/削顶/窄带 | 第2级视觉: 硬切/低在场率<br/>第3级同步: 音画错位/静态唇配音 | 第4级纯净度: 串音/换人/SWIPE 伴奏"]
+        A8 -->|"无真缺陷且满足 8 项高标"| G1["TIER_GOLD 金池正样本<br/>.npz + .target.wav (20Hz 高通 100% 原始波形)"]
+        A8 -->|"无真缺陷的其余自然语音"| G2["TIER_SILVER 银池正样本<br/>.npz + .target.wav (20Hz 高通 100% 原始波形)"]
+        A8 -->|"存在真缺陷但含 >=10 帧 State-B"| G3["物理隔离纯视觉负样本<br/>.neg.npz (is_clean_target=False, 绝不生成 .wav)"]
+        G1 --> G4["48 列 Zstd 压缩 Parquet 台账 + .done.json 溯源回执<br/>(强制记录 pipeline_version=2.1.0 与 40 位 engine_commit_hash)"]
+        G2 --> G4
+        G3 --> G4
+    end
+
+    subgraph S2["第二阶段：在线 15s-45s 四态动态重混与双流视觉桥接 (LongFormAVTSEDataset)"]
+        G1 --> M1["多话轮四态时间轴动态组装 (SS 42% / SQ 23% / QS 23% / QQ 12%)<br/>强制 >=2 异说话人池 + 同说话人静默脸乒乓回放/微动合成<br/>30% QS 注入同人反序失步非发声唇动 + 20ms 半汉宁接缝"]
+        G2 --> M1
+        G3 --> M1
+        M1 --> M2["防双重混响门与有界延迟同室 RIR 声学仿真<br/>若原片中位 C50 < 15.0 dB 自动跳过合成 RIR 卷积<br/>干声卷积 3D 鞋盒同室 RIR (预延迟 <=2.0ms, 真值取直达+50ms 早反射)"]
+        M2 --> M3["目标锁定后三路径分层唇部遮挡与微失步扰动<br/>t >= t_lock 后 65% 概率注入 0.64-2s / 2-5.04s / 5.2-10s 遮挡<br/>real_curated + synthetic_occluder (上半脸 0.50H 护眼) + visual_dropout"]
+        M3 --> M4["GPU 零开销原位全脸-唇部双流桥接 (face_lip_bridge.py)<br/>112x112 全脸 RGB 运动学支路 + 原位切片派生 88x88 AV-HuBERT 归一化灰度唇部流<br/>上下脸空间方差可见度先验 + 动态置信度门控融合"]
+        M4 --> M5["AMP 安全静音感知解耦损失与防虚高评测守卫<br/>SilenceAwareAVTSELoss (尺度敏感 SDR + 0.3 幂压缩复数 STFT + -35dB 软地板 + pVAD BCE)<br/>160ms 爆破音保持施密特静音门 + 全零输出 -30.0 dB SI-SDR 防虚高评测守卫"]
+    end
 ```
 
-## 3. 核心数学原理与算法推导
+### 3.2 信号与张量流拓扑图（纯中文盒式架构图）
 
-### 3.1 严格音画整数时钟锁定与容器起始偏移补偿
+```text
+┌──────────────────────────────────────────────────────────────────────────────────────────────┐
+│                     阶段一：离线跨语料多模态 GPU 提纯引擎（25.0 fps / 16,000 Hz）             │
+│                                                                                              │
+│  [只读多模态数据源]                                                                          │
+│   ├─ AVSpeech 冷库 161 卷 .tar (200.9 万对) ──► os.pread() 字节直读 ──► 项目持久暂存工作区     │
+│   ├─ VoxCeleb2 / VoxBlink2 / LRS3 / MuAViC  ──► DirectoryVideoCorpusAdapter 目录树流式解码    │
+│   └─ CANDOR / RoomReader / 自定义 JSONL     ──► LongFormDialog (关键帧 seek 滑窗) / JSONL     │
+│                                      │                                                       │
+│                                      ▼  严格 PTS 时钟锁相：T 帧视频 ◄══► T × 640 采样点音频   │
+│  ┌───────────────────────────────────┴────────────────────────────────────────────────────┐  │
+│  │ 视觉支路：frames_rgb (T, H, W, 3) uint8                                                 │  │
+│  │  1. InsightFace (det_10g + w600k_r50 + 2d106det) ──► 同帧重叠框去重 (cos >= 0.92)       │  │
+│  │  2. 首段锚点锁定 (dist <= 0.28) + Viterbi 动态规划防串人 (switch_penalty = 0.35)         │  │
+│  │  3. YCrCb MAD + 巴氏距离 + 框跳变硬切检测 ──► cut_before_frame (T,) bool                 │  │
+│  │  4. 无切镜段内零相位 Savitzky-Golay (9帧2阶) 刚性上脸防抖 ──► face_rgb (T, 112, 112, 3) │  │
+│  │  5. 实证 2d106det 内外唇孔径 mar_curve (T,) + 四象限肤色/偏航真实遮挡分类与严重度        │  │
+│  └───────────────────────────────────┬────────────────────────────────────────────────────┘  │
+│                                      │                                                       │
+│  ┌───────────────────────────────────┼────────────────────────────────────────────────────┐  │
+│  │ 声学与跨模态仲裁支路：audio_16k (T × 640,) float32（全程严禁幅度归一化）                │  │
+│  │  1. Nemotron-3 (10ms, 8 槽) ──► 4×10ms 槽位均值 + 第2大槽 + 3点中值 ──► P_vad, P_ovl     │  │
+│  │  2. 音节调制包络 [0.25, 9.0] Hz + ±15 帧全局互相关 + 竞争脸抑制 ──► P_sync, P_asd        │  │
+│  │  3. ReDimNet2-Plus 两阶段自举 + 双尺度有声宏岛滑窗 (30f 基线 / 15f 否决) ──► S_sv (T,)   │  │
+│  │  4. 25Hz 8 态仲裁 FSM (声纹否决 S_sv < 0.34 + ±3 帧保护领) + 无切镜多短语/锁定后遮挡提取 │  │
+│  └───────────────────────────────────┬────────────────────────────────────────────────────┘  │
+│                                      ▼                                                       │
+│  [四级真缺陷准入漏斗：自然房间混响完全保留 · 绝不检验 C50/DNSMOS 门槛 · 零谱掩码波形修改]    │
+│   ├─ 准入正样本 (TIER_GOLD / TIER_SILVER) ──► <key>.npz (14 键元数据) + <key>.target.wav     │
+│   ├─ 被拒但含有效 State-B 静默/动嘴反例   ──► <key>.neg.npz (5 键纯视觉负例, 无 .wav 文件)   │
+│   └─ 分片原子提交台账                     ──► <shard>.curated.parquet (48 列) + .done.json   │
+└──────────────────────────────────────────────┬───────────────────────────────────────────────┘
+                                               │
+                                               ▼
+┌──────────────────────────────────────────────────────────────────────────────────────────────┐
+│                阶段二：在线 15s–45s 四态动态声学重混与 GPU 原位全脸-唇部双流桥接              │
+│                                                                                              │
+│  [LongFormAVTSEDataset 单条多轮序列构造 (T_f 帧 = 15s~45s, T_s = T_f × 640 采样点)]          │
+│   ├─ 时间轴四态配比：SS (42% 重叠) + SQ (23% 独白) + QS (23% 目标静默+强干扰) + QQ (12% 底噪)│
+│   ├─ 防双重混响门：中位 brouhaha_c50_db < 15.0 dB 时跳过目标路合成 RIR，否则取直达+50ms早反射│
+│   ├─ 锁定后三路径遮挡 (t >= t_lock, p=0.65)：0.64-2s / 2-5.04s / 5.2-10s 分层 (0.50H 护眼)   │
+│   └─ collate_avtse_batch 批处理输出张量契约：                                                │
+│        • mixture_audio             : (B, T_s)             float32 混合输入音频               │
+│        • target_audio              : (B, T_s)             float32 监督真值 (QS/QQ 严格为 0)  │
+│        • target_video              : (B, T_f, 3, 112, 112) float32 [0,1] 对齐全脸 RGB 流      │
+│        • target_lip_avhubert       : (B, 1, T_f, 88, 88)  float32 AV-HuBERT 归一化灰度唇部流 │
+│        • target_pvad / regime_25hz : (B, T_f)             float32 / int64 帧级发声与四态编码 │
+│        • occlusion_{type,source,severity,elapsed_sec}_25hz : (B, T_f) 四维帧级遮挡监督张量   │
+│                                      │                                                       │
+│                                      ▼                                                       │
+│  [DualStreamFaceLipFusionBridge + SilenceAwareAVTSELoss + -30.0 dB 全零输出评测守卫]         │
+│   └─ 离线双向 / 流式因果全脸编码 + 冻结/微调 AV-HuBERT + 遮挡门控 ──► 解耦波形/复数谱/静音损失│
+└──────────────────────────────────────────────────────────────────────────────────────────────┘
+```
 
-系统全局固定视频帧率 $f_v = 25\text{ fps}$（帧周期 $T_v = 40.0\text{ ms}$），音频采样率 $f_a = 16000\text{ Hz}$，实现精确无理数零累积误差锁定：
+## 4. 核心数学原理与算法体系（12 大模块源码级推导）
+
+### 4.1 `25fps / 16kHz`（`640 samples/frame`）零漂移 PTS 解码与容器偏移补偿
+
+`io/tos_conformed.py::decode_local_pair_25fps_16k` 与 `io/corpus_adapters.py::extract_embedded_audio_to_wav` 锁定全局目标帧率 $f_v = 25\text{ fps}$（帧周期 $40.0\text{ ms}$）与单声道采样率 $f_a = 16000\text{ Hz}$，实现严格整数采样锁定：
 
 $$N_{\text{spf}} = \frac{f_a}{f_v} = \frac{16000}{25} = 640\text{ samples/frame}$$
 
-解码器按每帧真实显示时间戳 $t_{\text{pts}} = \text{PTS} \cdot \text{time\_base}$ 映射至离散 `25 Hz` 栅格 $k = \text{round}(t_{\text{pts}} \cdot 25)$。针对 MP4 容器常见的 B 帧合成时间偏移（$0 \le t_{v,0} \le 0.50\text{ s}$），内嵌音频重采样后按 $\Delta n = \text{round}((t_{v,0} - t_{a,0}) \cdot f_a)$ 进行精确采样点补偿，并统一裁剪为 $L_{\text{audio}} = T_{\text{frames}} \times 640$，彻底消除亚帧级音画初相漂移。
+解码器基于每帧真实显示时间戳 $t_{\text{pts}} = \text{PTS} \cdot \text{time\_base}$ 二分最近邻映射至 `25 Hz` 均匀栅格 $\tau_k = k / 25.0$；当视频首帧与音频首帧存在合理 MP4 B 帧 CTS 起始偏移（$|t_{v,0} - t_{a,0}| \le 0.50\text{ s}$）时，精确补偿 $\Delta n = \text{round}((t_{v,0} - t_{a,0}) \cdot f_a)$ 个采样点，并统一截取为 $L_{\text{audio}} = T_{\text{frames}} \times 640$（全程 `normalize_audio = False`）。
 
-### 3.2 起始锚点约束的二状态 Viterbi 全局防跳变人脸追踪
+### 4.2 锚点锁定 Viterbi 防串人追踪、多特征硬切检测与分段零相位刚性防抖
 
-给定第 $t$ 帧经余弦去重（$\cos(\mathbf{e}_i, \mathbf{e}_j) \ge 0.92$ 且 $\text{IoU} > 0.35$ 合并）后的候选人脸集合 $\{\mathcal{D}_{t,i}\}_{i=1}^{M_t}$ 及首帧归一化锚点 $\mathbf{p}_{\text{anc}} = (x_{\text{csv}}, y_{\text{csv}}) \in [0, 1]^2$，先由锚点邻域（归一化欧氏距离 $\le 0.28$）锁定目标参考声纹-人脸表征 $\bar{\mathbf{e}}_{\text{ref}}$。随后在状态空间 $s_t \in \{0\text{ (缺失/遮挡)}, 1, \dots, M_t\}$ 上求解全局最大后验路径：
+1. **精简三子网人脸检测与余弦去重**（`visual/face_tracker.py`）：显式指定 `allowed_modules=["detection", "recognition", "landmark_2d_106"]`（跳过冗余 3D-68 点与年龄性别 ONNX 模型，吞吐提升 `~40%`），同帧重叠框满足 $\text{IoU} \ge 0.45$ 或 $(\text{IoU} \ge 0.20 \land \cos \ge 0.92)$ 自动合并。
+2. **首段锚点约束二状态 Viterbi 动态规划**：在前 `25` 帧内匹配距离 `(face_x, face_y)` `<= 0.28` 的目标框建立身份原型 $\mathbf{p}$，随后在 `{0..M_t-1 候选框, M_t 缺失态}` 上最大化发射得分与帧间转移得分（对 $\text{IoU} < 0.15 \land \cos < 0.65$ 的身份突变施加惩罚 $\lambda_{\text{sw}} = 0.35$），同时完整保留同框竞争人脸 `competitor_detections`。
+3. **镜头硬切检测与分段零相位 Savitzky-Golay 防抖**（`detect_visual_cuts_and_jumps` & `cropper.py`）：联合 `64×64` `YCrCb` 加权 `MAD`、16-bin 巴氏直方图距离、框中心跳变、面积突变比与相邻身份余弦骤降检出帧前硬切 `cut_before_frame[t]`；仅在**无切镜连续可见子段内**对上脸刚性 5 点施加 `9` 帧 2 阶双向零相位 Savitzky-Golay 平滑，严禁跨切镜涂抹、严禁平滑嘴唇内缘点，缺失帧严格置零黑屏。
 
-$$V_t(i) = \phi_t(i) + \max_{j \in \{0,\dots,M_{t-1}\}} \Big( V_{t-1}(j) + \psi(j \to i) \Big)$$
+### 4.3 `2d106det` 实证唇动孔径与 `112×112 -> 88×88` 原位双流几何证明
 
-其中观测发射得分 $\phi_t(i) = 0.65 \cos(\mathbf{e}_{t,i}, \bar{\mathbf{e}}_{\text{ref}}) + 0.20 c_{t,i} + 0.15 a_{t,i}$（$c_{t,i}$ 为检测置信度，$a_{t,i}$ 为相对框面积先验），相邻帧状态转移势函数为：
-
-$$\psi(j \to i) = 0.55 \cos(\mathbf{e}_{t-1,j}, \mathbf{e}_{t,i}) + 0.45\,\text{IoU}(B_{t-1,j}, B_{t,i}) - \lambda_{\text{sw}} \cdot \mathbb{I}\big[\cos(\mathbf{e}_{t-1,j}, \mathbf{e}_{t,i}) < 0.45\big]$$
-
-跳变惩罚项 $\lambda_{\text{sw}} = 0.35$ 从数学上阻止了当同框竞争说话人框面积更大或目标人短暂低头时发生身份串人。
-
-### 3.3 零相位上脸刚性防抖、`2d106det` 实证唇动孔径与双流 `112×112 → 88×88` 几何证明
-
-- **零相位刚性防抖（严禁平滑嘴唇点）**：对 `InsightFace` 5 个关键点中的上半脸刚性结构（双目 + 鼻尖，嘴角权重压低）沿时间轴双向施加窗口长度 $W=9$（`360 ms`）、二阶多项式的零相位 Savitzky-Golay 滤波后求解 2D 相似变换矩阵 $M_t \in \mathbb{R}^{2\times 3}$ 映射至 `CANONICAL_112_KPS5`。这保证了零群延迟且 `100%` 保留真实高频唇动微速度 $\Delta \text{MAR}_t$；目标缺失帧（$s_t = 0$）严格填纯黑 `0`，绝不重复上一帧。
-- **`2d106det` 唇动纵横比（MAR）实证拓扑公式**：经实测 `InsightFace buffalo_l` 的 `2d106det` 106 点拓扑，左/右外嘴角为索引 `52 / 61`，上/下内唇正中点为 `62 / 60`，上/下外唇正中点为 `71 / 53`（注：索引 `66` 为左上唇侧点，绝不可用于垂直开口度计算）：
+- **实证校准 `2d106det` 唇动孔径（MAR）**：经冷库真实人脸逐点坐标核验，左/右外嘴角为索引 `52 / 61`，上/下内唇中点为 `62 / 60`，上/下外唇中点为 `71 / 53`（索引 `66` 为左上唇侧点，不可用于垂直孔径计算）：
 
 $$\text{MAR}_t = \frac{\|\mathbf{p}_{t,60} - \mathbf{p}_{t,62}\|_2 + 0.30\,\|\mathbf{p}_{t,53} - \mathbf{p}_{t,71}\|_2}{\|\mathbf{p}_{t,61} - \mathbf{p}_{t,52}\|_2 + \epsilon}$$
 
-- **`112×112` 全脸原位切片派生 `88×88` `AV-HuBERT` 标准唇部张量**：在 `CANONICAL_112_KPS5` 中，左右嘴角固定在 $(41.55, 87.37)$ 与 $(70.73, 87.20)$。原位切片 $y \in [57, 112), x \in [28, 84)$（`55×56` 像素）并双线性重采样至 `88×88` 灰度图后：
+- **`112×112` 全脸原位切片派生 `88×88` `AV-HuBERT` 标准唇部流**（`visual/face_lip_bridge.py`）：在 `CANONICAL_112_KPS5` 坐标系中，双嘴角不动点为 $(41.55, 87.37)$ 与 $(70.73, 87.20)$。直接原位切片 `y=[57:112], x=[28:84]`（高 `55 px`、宽 `56 px`）转 BT.601 灰度双线性重采样至 `88×88`（确保 `int(...)` 静态尺寸兼容 ONNX 图追踪），并按 `(x - 0.421) / 0.165` 标准化（纯黑缺失帧保持精确 `0.0`）。
 
-$$I_{\text{lip},88}(t) = \begin{cases} \dfrac{\text{Resize}_{88\times 88}\big(0.299 R + 0.587 G + 0.114 B\big) - 0.421}{0.165}, & \max(I_{\text{gray},t}) > 10^{-4} \\ 0, & \text{otherwise (occluded / padded)} \end{cases}$$
+### 4.4 混响免疫型槽位均值重叠池化与双尺度有声宏岛声纹轨迹
 
-不仅嘴宽精确落入 `AV-HuBERT` 预训练期望的 `~52 px` 尺度，而且遮挡黑帧保持严格 `0.0`（避免变成 $(0 - 0.421)/0.165 = -2.55$ 虚假高激活偏置）。
+1. **混响免疫型 `Nemotron-3` `10ms -> 25Hz` 池化**（`audio/onnx_models.py`）：先在每个 `40 ms` 视频帧内部的 `4` 个 `10 ms` 步上**按固定说话人槽位取均值** $\bar{p}_{t,s} = \frac{1}{4}\sum_{r=0}^3 p_{4t+r, s}$，再排序取最大槽位为 $P_{\text{vad}}(t)$、**第 2 大槽位经 `3-tap`（`120 ms`）中值滤波**为 $P_{\text{ovl}}(t)$，将单人自然混响在相邻槽位产生的 `10 ms` 瞬时散射尖峰衰减 **4 倍**，同时对真实双人串音零衰减。
+2. **双尺度无静音稀释有声宏岛声纹一致性**（`pipeline/state_machine.py`）：先提取高置信同步单人帧自举 `192` 维 `ReDimNet2-Plus` 白金锚点 $\bar{\mathbf{v}}_{\text{plat}}$；随后仅在有声帧（桥接 `<= 1.0 s` 自然呼吸停顿构成有声宏岛）内通过 **`30` 帧（`1.2 s`）基线窗 + `15` 帧（`0.6 s`）短窗跨人否决**评估 `min_clean_sliding_sv`，彻底消除静音呼吸段对声纹余弦的稀释假死与句末气音跌落误报。
 
-### 3.4 21 延迟向量化音画锁相熵门控与空间排他（Explaining-Away）ASD
+### 4.5 占空比不变音节调制包络与全局 `±600 ms` 音唇锁相仲裁
 
-令局部 z-score 标准化后的对数声学帧包络为 $\tilde{a}_t$，目标唇动一阶动量组合特征为 $\tilde{m}_{\text{tar},t}$。预构造 21 个离散延迟 $\tau \in \{-10, -9, \dots, +10\}$（对应 `[-400 ms, +400 ms]`，步长 `40 ms`）的移位矩阵 $\mathbf{M} \in \mathbb{R}^{21 \times T}$，在 `1.0 s`（25 帧）滑动窗内计算延迟响应分布 $r_t(\tau)$ 及温度 $\beta=6.0$ 的软最大概率 $q_t(\tau) = \text{softmax}_\tau(\beta r_t(\tau))$：
+`visual/asd_sync.py` 提取 `[150, 3800] Hz` 语音频带半波起始增强包络并带通滤波至 `[0.25, 9.0] Hz` 音节开合频段（以 `P90` 峰值与调制深度锚定，彻底解决旧版 `P15` 在满语速演讲下坍缩的问题），与未整流口型孔径信号 $\text{MAR}(t) + O_{\text{dark}}(t)$ 在全局 `[-15, +15]` 帧（`±600 ms`）延迟范围内计算互相关峰值位置 `global_av_lag_frames` 与零延迟显著度，精准分离**微幅同步唇动真样本**、**音画错位（`av_desync`）**与**静态唇画外配音（`static_lip_voiceover`）**，并结合同框竞争脸空间排他软竞争计算 $P_{\text{asd}}(t)$。
 
-$$P_{\text{sync}}(t) = \text{clip}\!\left(\frac{q_t(\tau=0) + q_t(\tau=-1) + q_t(\tau=+1) - \frac{3}{21}}{0.55}, 0, 1\right) \cdot \left(1 - \frac{H(q_t)}{\ln 21}\right)^{0.6}$$
+### 4.6 25Hz 8 态联合仲裁状态机、声纹一票否决与锁定后真实遮挡独白提取
 
-当画面中存在 $K$ 个同框竞争人脸 $\{c_1, \dots, c_K\}$ 时，若旁人唇动与当前声学包络锁相得分 $u_{c_k}(t)$ 远高于目标人静态嘴唇得分 $u_{\text{tar}}(t)$，空间排他软竞争机制自动压低目标发声后验：
+`run_trimodal_25hz_fsm` 将每帧路由为 8 态之一：核心正例态 `STATE_A_CLEAN`（五维与门通过）与锁定后短暂遮挡独白态 `STATE_C_OCCLUDED`（画面暂失但 `S_sv >= 0.58` 且无重叠）；核心负例态包括 `STATE_B_STATIC` 以及**声纹一票否决（$P_{\text{vad}} \ge 0.45$ 但 $S_{\text{sv}} < 0.34$）**捕获的画外有人说话而目标人动嘴硬负例 `STATE_B_HARD_MOTION`。所有发声边界向两侧膨胀 `±3` 帧（`±120 ms`）发音预备期保护领腐蚀相邻 `State B` 为 `STATE_QUARANTINE`。随后 `extract_best_cutfree_clean_segment` 在无镜头硬切区间内桥接同人安静呼吸停顿、修剪首尾串音泄漏，并完整保留目标可见锁定后持续 `>= 0.8s` 的 `STATE_C_OCCLUDED` 转身/挡嘴自然独白段。
 
-$$P_{\text{asd}}(t) = \frac{\exp(\gamma u_{\text{tar}}(t))}{\exp(\gamma u_{\text{tar}}(t)) + \sum_{k=1}^{K}\exp(\gamma u_{c_k}(t)) + \exp(\gamma u_{\text{bg}})}$$
+### 4.7 SWIPE 基频梳状抵消伴奏检测与四级真缺陷无损门控漏斗
 
-### 3.5 25Hz 三模态联合仲裁有限状态机（FSM）与声纹一票否决
+1. **SWIPE 人声基频梳状抵消多音伴奏检测**（`audio/dsp.py::estimate_bgm_accompaniment_enr_db`）：先追踪有声帧主说话人基频 $f_0(t) \in [85, 341)\text{ Hz}$ 并在功率谱上精确挖除 $k f_0(t)$ 整数倍人声谐波梳齿，仅对残余非人声持续水平谐波脊积分计算伴奏能量比 `bgm_enr_db`，彻底根治长元音泛音与房间驻波被误判为背景音乐的问题。
+2. **四级真缺陷门控与无损金/银分级**（`pipeline/quality_gates.py`）：**绝不因 `brouhaha_c50_db` 或 `DNSMOS` 拒收样本，绝不运行谱掩码波形净化器（`used_phase_mask_purifier = False`）**。严格按以下四级拦截真缺陷：
 
-结合 `Nemotron-3 Diarization` 10ms 8 说话人排序池化得到的帧级语音活动度 $P_{\text{vad}}(t) = \text{mean}_{4}(p_{(1)})$ 与多人重叠概率 $P_{\text{ovl}}(t) = \max_{4}(p_{(2)})$，以及两阶段自举白金声纹锚点余弦相似度 $S_{\text{sv}}(t) = \cos(\mathbf{v}_t, \bar{\mathbf{v}}_{\text{plat}})$：
-
-1. **`STATE_A_CLEAN`（纯净目标单人发声）**：$M_{\text{vis}}=1 \land P_{\text{vad}} \ge 0.55 \land P_{\text{ovl}} < 0.28 \land P_{\text{asd}} \ge 0.60 \land P_{\text{sync}} \ge 0.50 \land S_{\text{sv}} \ge 0.52$。
-2. **`STATE_B_HARD_MOTION`（声纹否决型非发声唇动黄金硬负例）**：$M_{\text{vis}}=1 \land P_{\text{vad}} \ge 0.45 \land P_{\text{ovl}} < 0.25$，此时虽有语音甚至有嘴部动作（$\Delta\text{MAR}_t \ge 0.015$，如微笑/咀嚼），但**声纹一票否决 $S_{\text{sv}}(t) < 0.34$**（或 $S_{\text{sv}} < 0.44 \land P_{\text{sync}} < 0.32$），精确锁定“画外别人在说、画面目标人在动嘴但未发声”的最难反例。
-3. **`±120 ms`（`±3 帧`）发音预备期保护领**：人类发双唇音前 `60~120 ms` 唇部已开始预张开。所有发声区间向两侧膨胀 3 帧并将落入其中的相邻 `State B` 边界帧降级为 `QUARANTINE_IGNORE`，彻底消除训练真值切掉句首第 1 个辅音的病灶。
-
-### 3.6 伴奏谐波脊检测、有界延迟同室早期反射 RIR 与静音感知解耦损失
-
-- **持续伴奏谐波脊能量比（`ENR_inst`）**：对幅度谱 $|X(f,t)|$ 先沿时间轴做 `~510 ms`（51 帧）中值滤波提取持续稳态分量 $H(f,t)$，再沿频率轴做 `17 bins`（`~531 Hz`）中值滤波估计宽带共振峰包络基底 $B(f,t)$，剥离出窄带持续乐器/和弦谐波脊 $R(f,t) = \min(|X|, \max(H - 1.4 B, 0))$，即使在无停顿连续说话期间也能精准检出 `>-22 dB` 的垫乐。
-- **有界预延迟同室早期反射真值**：令目标直达声峰值索引为 $d_0 \le 32\text{ samples }(2.0\text{ ms})$，早期反射截断窗为 $d_{\text{early}} = d_0 + 0.050 f_a$（`50 ms`）。以早期脉冲响应范数 $Z = \|h_{\text{tar}}[0:d_{\text{early}}]\|_2$ 同步归一化完整混响核与早期目标核：
-
-$$\tilde{h}_{\text{full}} = \frac{h_{\text{tar}}}{Z}, \qquad \tilde{h}_{\text{early}} = \frac{h_{\text{tar}} \cdot \mathbb{I}[n < d_{\text{early}}]}{Z}$$
-
-混合输入为 $x_{\text{mix}} = \tilde{h}_{\text{full}} * s_{\text{tar}} + \sum_{k=1}^{K} h_{\text{int},k} * s_{\text{int},k} + n$，目标真值为 $y_{\text{gt}} = \mathcal{S}_{10\text{ms}}(M_{\text{active}}) \odot (\tilde{h}_{\text{early}} * s_{\text{tar}})$，其中 $\mathcal{S}_{10\text{ms}}$ 为消除边缘截断咔哒声的 `10 ms` 升余弦平滑包络，静音段（$M_{\text{active}}=0$）严格满足 $y_{\text{gt}}(t) \equiv 0$。
-- **抗除零与抗坍缩静音感知损失（`SilenceAwareAVTSELoss`）**：将每个样本按有声掩码 $M_a$ 与静音掩码 $M_s = 1 - M_a$ 解耦：
-
-$$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{active}} + w_{\text{sil}}\mathcal{L}_{\text{silent}} + w_{\text{vad}}\mathcal{L}_{\text{BCE}}(\hat{z}_{\text{pvad}}, y_{\text{pvad}})$$
-
-其中有声段结合**尺度敏感 SDR** 与 **`FP32` 保护的 `0.3` 次幂压缩复数 STFT 损失**锁定真实幅度与高频清音相位：
-
-$$\mathcal{L}_{\text{active}} = -10\log_{10}\!\left(\frac{\|M_a \odot y\|^2 + \epsilon}{\|M_a \odot (\hat{y} - y)\|^2 + \epsilon}\right) + w_{\text{stft}}\left(\big\||S_{\hat{y}}|^{0.3} - |S_y|^{0.3}\big\|_1 + \big\||S_{\hat{y}}|^{0.3}e^{j\angle S_{\hat{y}}} - |S_y|^{0.3}e^{j\angle S_y}\big\|_1\right)$$
-
-静音反例段引入相对于混合输入能量的 **`-35 dB`（$\alpha_{\text{floor}} = 10^{-3.5}$）软地板**：
-
-$$\mathcal{L}_{\text{silent}} = 10\log_{10}\!\left(\frac{\|M_s \odot \hat{y}\|^2 + \alpha_{\text{floor}}\|M_s \odot x_{\text{mix}}\|^2 + \epsilon}{\alpha_{\text{floor}}\|M_s \odot x_{\text{mix}}\|^2 + \epsilon}\right)$$
-
-当静音段残余泄漏低于混合能量的 `-35 dB` 时梯度自然平滑衰减，从而既强力压灭 `QS` 旁人串音，又绝不诱发“为逃避 `-80 dB` 极端静音惩罚而吞掉目标说话人弱爆破音/句首气音”的门控坍缩，且在 **100% Target-Absent 全静音 Batch** 下全程零 `NaN`。
-
-## 4. 全模块逐文件功能详解
-
-| 模块路径 | 核心职责与关键实现 |
-| :--- | :--- |
-| `src/avtse_curator/config.py` | 分层 YAML 配置合并、`AVTSE_*` 环境变量覆盖与 `CuratorConfig.validate()` 物理/超参不变量启动校验。 |
-| `src/avtse_curator/cli.py` | 暴露 5 个标准化命令行入口（`avtse-download-models`、`avtse-inspect-corpora`、`avtse-pilot-audit`、`avtse-curate-corpus`、`avtse-verify-e2e`），支持 `--resume` 断点续跑。 |
-| `src/avtse_curator/io/tos_conformed.py` | 解析 `.members.jsonl.gz` 偏移索引，通过 `os.pread()` 免解压直读冷库 `.tar` 至项目持久工作目录 `shm_staging_dir`，完成 SHA-256 校验与 `25fps / 16kHz` 起始偏移对齐解码。 |
-| `src/avtse_curator/io/avspeech_meta.py` | C 层前缀切片加速（`<0.3s` 扫完 262 万行 CSV）的官方 `(face_x, face_y)` 锚点索引、越界坐标清洗与同母视频多切片聚类。 |
-| `src/avtse_curator/io/corpus_adapters.py` | 统一跨数据集适配器协议：覆盖 `AVSpeechConformedAdapter`、`DirectoryVideoCorpusAdapter`、`JSONLManifestCorpusAdapter`、`LongFormDialogCorpusAdapter`（自动关键帧 seek 滑窗切分）与 HSV 直方图硬切镜头检测。 |
-| `src/avtse_curator/io/companion_corpora.py` | 免解包盘点 `/aispeech-cfs` 冷库辅助多模态语料（`CANDOR`、`RoomReader`、`UniTalk-ASD`、`Real-World-AVSE`、`AudioSet-Strong` 等）。 |
-| `src/avtse_curator/visual/face_tracker.py` | 精简三模块 `InsightFace buffalo_l` GPU 推理、同帧重叠框余弦去重与锚点引导二状态 Viterbi 防串人轨迹解码。 |
-| `src/avtse_curator/visual/cropper.py` | 零相位 Savitzky-Golay 上脸 5 点刚性平滑、`112×112` 全脸 RGB 仿射裁剪、遮挡帧归零与实证校准 `2d106det` 内外唇孔径 MAR 提取。 |
-| `src/avtse_curator/visual/asd_sync.py` | BLAS 向量化 21 延迟（`[-400ms, +400ms]`）音画锁相度、同步香农熵门控与同框多说话人空间排他 ASD 打分。 |
-| `src/avtse_curator/visual/face_lip_bridge.py` | GPU 零开销 `112×112 RGB → 88×88 AV-HuBERT Grayscale Lip` 原位派生器、`GroupNorm` 全脸运动学编码器（支持离线双向与 `causal=True` 严格因果流式）及遮挡感知置信度门控融合前端。 |
-| `src/avtse_curator/audio/dsp.py` | `20 Hz` 零相位高通、Welch 抗伪采样有效带宽估计、二维中值持续伴奏谐波脊 `ENR_inst` 检测与 `20 ms` 半汉宁无咔哒声边缘窗。 |
-| `src/avtse_curator/audio/onnx_models.py` | GPU/CPU 自适应 ONNX 推理封装：`Nemotron3Diarizer25Hz`（10ms 8 说话人池化至 25Hz VAD/Overlap）、`ReDimNet2PlusSV`（192-D 无反射填充动态声纹）、`BrouhahaAcousticsONNX`（`SNR` & $C_{50}$）与无冗余单窗铺满 `DNSMOSP835Scorer`。 |
-| `src/avtse_curator/audio/mask_purifier.py` | `TIER_SILVER` 专用 100% 零相移实值复数谱决策导向维纳掩码轻度净化器。 |
-| `src/avtse_curator/pipeline/state_machine.py` | 两阶段白金声纹自举与 `25 Hz` 8 态有限状态机（含声纹一票否决、`±120 ms` 发音预备期保护领、词内爆破音闭塞桥接与 `find_longest_state_span` 多轮纯净段隔离）。 |
-| `src/avtse_curator/pipeline/quality_gates.py` | 五级单人干声准入漏斗，输出 `TIER_GOLD` / `TIER_SILVER`（强制净化前后声纹余弦 `>= 0.85`） / `REJECTED` 及精确拒收原因列表。 |
-| `src/avtse_curator/pipeline/curator_worker.py` | 多语料分片提纯执行器：纯净区间精确裁剪、正样本 `.npz+.target.wav` 与纯负例 `.neg.npz` 物理隔离、原子 `.tmp` 落盘与 `.done.json` 断点续跑。 |
-| `src/avtse_curator/dataset/rir_acoustics.py` | `Pyroomacoustics` 3D 同室多声源 RIR 生成器（预延迟 `<= 2.0 ms`，直达+前 `50 ms` 早期反射单位范数对齐）。 |
-| `src/avtse_curator/dataset/visual_augment.py` | 对称乒乓静默回放、单帧闭嘴生理微动合成、`±3 帧` 全局音画微失步、流式掉帧追帧与正交下半脸遮挡/黑屏模拟。 |
-| `src/avtse_curator/dataset/longform_mixer.py` | PyTorch `LongFormAVTSEDataset` 与 `collate_avtse_batch`：组装 `15s~45s` `SS/SQ/QS/QQ` 多轮序列，强制同说话人静默脸锁定与 `>=2` 异说话人池校验，同时输出 `112×112` 全脸与 `88×88` `AV-HuBERT` 唇部张量。 |
-| `src/avtse_curator/losses/silence_aware_loss.py` | `AMP` 安全的 `SilenceAwareAVTSELoss` 与带 `160 ms` 爆破音保护保持期的 `InferenceSilenceGateAndMemoryAnchor`（施密特迟滞静音钳位 + 长静默声纹记忆冻结）。 |
-| `src/avtse_curator/losses/metrics.py` | 长视频完整评测指标套件：全局有声段 `SI-SDR / SI-SDRi / SDR`、静音段 `dBFS / ESR_dB / Quiet CSR / FER`（含句尾短静音窗覆盖）及 `SQ / SS / QS / QQ` 四态分项指标。 |
-
-## 5. 全量 YAML 配置参数逐项字典（Every Parameter Explained）
-
-以下列出 `configs/default.yaml` 与 `configs/dev_a800_2gpus.yaml` 中每一个配置键的默认值、物理单位与调参影响：
-
-### 5.1 `pipeline` & `hardware`（全局物理时钟与硬件并发）
-
-| 参数路径 | 默认值 | 类型 / 单位 | 精确物理含义与约束 |
-| :--- | :--- | :--- | :--- |
-| `pipeline.version` | `"2.1.0"` | `str` | 管线协议版本号，写入 `.done.json` 审计回执。 |
-| `pipeline.video_fps` | `25` | `int` (fps) | 全局统一视频帧率，每帧严格对应 `40.0 ms`。 |
-| `pipeline.audio_sample_rate` | `16000` | `int` (Hz) | 全局统一单声道音频采样率。 |
-| `pipeline.samples_per_video_frame` | `640` | `int` (samples) | 每视频帧对应的精确音频采样点数，必须满足 `audio_sample_rate == video_fps * samples_per_video_frame`。 |
-| `pipeline.normalize_audio` | `false` | `bool` | **铁律必须为 `false`**：严禁对切片或滑窗独立做 RMS/峰值归一化，否则会破坏静音段零能量真值。 |
-| `hardware.num_gpus` | `2` | `int` | 服务器可用 GPU 卡数（用于多卷并行分片调度参考）。 |
-| `hardware.io_prefetch_workers` | `8` | `int` | I/O 预取并发工作线程数。 |
-| `hardware.ort_gpu_mem_limit_gb` | `6.0` | `float` (GiB) | 单个 ONNXRuntime CUDA Session 显存池上限，防止单模型独占 80GB 显存。 |
-
-### 5.2 `paths` & `models`（存储挂载与预训练模型路径）
-
-| 参数路径 | 说明 |
-| :--- | :--- |
-| `paths.tos_conformed_root` | 只读冷库 `AVSpeech conformed` 161 卷 `.tar` 与 `.members.jsonl.gz` 根目录。 |
-| `paths.avspeech_annotations_dir` | 官方 `avspeech_train.csv`（262 万行）与 `avspeech_test.csv` 所在目录。 |
-| `paths.companion_multimodal_root` | `CANDOR`、`RoomReader`、`UniTalk-ASD`、`Real-World-AVSE`、`AudioSet-Strong` 所在多模态冷库根目录。 |
-| `paths.shm_staging_dir` | 项目流式解码暂存工作区（默认 `/root/group-shared/voiceprint/work/avtse_engine_staging`，严禁使用内存盘或系统临时盘）。 |
-| `paths.min_shm_free_mb` | 启动前 `shm_staging_dir` 所在磁盘最低剩余空间阈值（默认 `4096 MB`）。 |
-| `paths.output_root` | 提纯产出的 Zstd Parquet、`.done.json` 与 `assets/` 存储根目录。 |
-| `models.nemotron3_diar_onnx` | NVIDIA `Nemotron-3` 10ms 8 说话人分离/重叠检测 ONNX 模型路径。 |
-| `models.redimnet2_plus_onnx` | `ReDimNet2-Plus` FP32 192 维动态长度声纹编码器 ONNX 路径。 |
-| `models.brouhaha_onnx` | `Brouhaha` 6s 窗物理信噪比 `SNR` 与早期混响清晰度 $C_{50}$ 估计 ONNX 路径。 |
-| `models.silero_vad_onnx` | 备用轻量级 `Silero VAD v6.3` ONNX 模型路径。 |
-| `models.dnsmos_primary_onnx` / `dnsmos_p808_onnx` | 微软 ITU-T P.835（`sig_bak_ovr.onnx`）与 P.808（`model_v8.onnx`）音质评分 ONNX 路径。 |
-| `models.insightface_root` | `InsightFace buffalo_l`（`det_10g.onnx` + `w600k_r50.onnx` + `2d106det.onnx`）权重根目录。 |
-
-### 5.3 `visual`（视觉追踪、防跳变与刚性防抖裁剪）
-
-| 参数路径 | 默认值 | 含义与调参影响 |
+| 门控层级 (`failed_stage`) | 规范拒收标签 (`reject_reasons`) | `configs/default.yaml` 精确触发判定条件 |
 | :--- | :--- | :--- |
-| `visual.crop_size` | `112` | 保存的全脸对齐 RGB 分辨率（`112×112`），兼容 `face_lip_bridge` 原位派生 `88×88` `AV-HuBERT` 嘴唇 ROI。 |
-| `visual.mouth_roi_size` | `88` | 离线调试附加嘴唇灰度图尺寸（`88×88`）。 |
-| `visual.savgol_window_frames` / `savgol_polyorder` | `9` / `2` | 零相位 Savitzky-Golay 刚性上脸防抖窗口（`9 帧 = 360 ms`）与多项式阶数；增大窗口防抖更稳，过大则会平滑快速转头。 |
-| `visual.anchor_max_norm_dist` | `0.28` | 首帧候选框中心与官方 `(face_x, face_y)` 允许的最大归一化欧氏距离；调小更严格防找错人。 |
-| `visual.viterbi_switch_penalty` | `0.35` | Viterbi 跨身份跳变惩罚 $\lambda_{\text{sw}}$；增大可进一步抑制同框多人交错时的轨迹串人。 |
-| `visual.duplicate_box_cos_thresh` | `0.92` | 同帧重叠检测框声纹/人脸余弦去重阈值。 |
-| `visual.min_valid_face_ratio` | `0.85` | 纯净训练片段要求的目标人脸最低有效在场率（低于 `85%` 不纳入正样本干声池）。 |
+| **`stage1_signal`（信号物理层）** | `silent_or_short_speech`<br/>`audio_clipping`<br/>`narrowband_audio` | • 原始 VAD 活跃语音 `< 1.20 s` 或有声 RMS `< -48.0 dBFS`<br/>• 削顶占比 `clipping_ratio > 0.0020`（`0.20%`）<br/>• 有效高频带宽 `eff_bandwidth_hz < 6400.0 Hz`（拦截 `<8kHz` 电话窄带伪升采样） |
+| **`stage2_visual`（视觉连续层）** | `cut_error`<br/>`low_face_presence` | • 提取段内含镜头硬切 `span_has_cut == True` 或全片被碎切无 `>= 1.20 s` 单镜<br/>• 扣除合法遮挡独白后人脸在场率 `< 0.85`，或首帧锚点未匹配 / 距离 `> 0.28` |
+| **`stage3_av_sync`（音唇同步层）** | `static_lip_voiceover`<br/>`av_desync` | • 静态人脸肖像或 B-roll 画外配音 `static_lip_voiceover == True`<br/>• 全局互相关检出音画失步，或 `av_sync_mean < 0.42` / `asd_target_mean < 0.42` |
+| **`stage4_purity`（单人纯净层）** | `boundary_error` / `crosstalk_overlap`<br/>`speaker_switch`<br/>`severe_background_interference`<br/>`insufficient_clean_span` | • 起止边界串音未净（`> 0.38`）、段内重叠率 `> 0.05` 或竞争脸均值 `> 0.35`<br/>• 双尺度有声滑窗最低声纹余弦 `min_sliding_sv_cos < 0.42`<br/>• SWIPE 伴奏比 `bgm_enr_db > -14.0 dB` 或 `brouhaha_snr_db < 5.0 dB`<br/>• 最终纯净目标发声时长 `active_speech_sec < 1.20 s` |
 
-### 5.4 `arbitration_fsm`（25Hz 三模态联合仲裁状态机）
+通过全部四级门控的样本均 `100%` 保留 `20 Hz` 零相位高通后的原始波形，若同时满足 8 项高标（`eff_bw >= 7000 Hz`、`clip <= 0.0005`、`bgm_enr <= -18.0 dB`、`overlap == 0.0`、`min_sv >= 0.52`、`face_ratio >= 0.95`、`av_sync >= 0.55`、`snr >= 16.0 dB`）标为 **`TIER_GOLD`**，其余无真缺陷自然样本标为 **`TIER_SILVER`**。
 
-| 参数路径 | 默认值 | 含义与调参影响 |
+### 4.8 在线四态组装、防双重混响 RIR、三路径锁定后遮挡与 `-30 dB` 评测守卫
+
+- **防双重混响同室 RIR**（`dataset/longform_mixer.py` & `rir_acoustics.py`）：当目标话轮中位 `brouhaha_c50_db < 15.0 dB` 时跳过目标路合成 RIR 二次卷积；当 `C50 >= 15.0 dB` 时生成预延迟 `<= 2.0 ms`（32 采样点）的同室 3D 鞋盒 RIR，以早期 `50 ms` 响应范数 $\|h_{\text{early}}\|_2$ 同步归一化完整响应与早期响应，并施加 `10 ms` 升余弦活跃包络消除截尾咔哒声。
+- **锁定后三路径分层遮挡**（`dataset/visual_augment.py`）：保障 `t < t_lock` 可见发声锁定窗后，以 `0.65` 概率按 `0.64–2.0s / 2.0–5.04s / 5.2–10.0s` 分层注入遮挡，其中合成物理遮挡严格钳位 `alpha[:int(0.50*H)] = 0.0` 保护双眼零渗漏。
+- **`SilenceAwareAVTSELoss` 与 `-30.0 dB` 全零静音评测守卫**（`losses/`）：有声段采用尺度敏感 SDR + `FP32` 保护 `0.3` 次幂压缩复数 STFT 损失，静音段采用相对于混合功率 `-35 dB`（$10^{-3.5}$）软地板的对数能量惩罚；`losses/metrics.py::compute_si_sdr_db` 对全零或极微能量输出（`sh_energy <= max(1e-12, 1e-10 * s_energy)`）强制返回 **`-30.0 dB`**，彻底杜绝全零静音模型骗取正 `SI-SDRi`。
+
+## 5. 仓库完整目录树与逐文件源码详解（含全部 14 个测试文件矩阵）
+
+```text
+avtse-data-engine/
+├── pyproject.toml                                         # 包定义与 5 个 CLI 命令行入口声明
+├── README.md                                              # 主架构技术白皮书（本文档）
+├── configs/
+│   ├── default.yaml                                       # v2.1.0 全局默认参数（自然混响准入、四级门控、混音与损失）
+│   └── dev_a800_2gpus.yaml                                # 双卡 A800 服务器生产路径与并发配置
+├── docs/
+│   ├── 01_PIPELINE_MISMATCH_AUDIT.md                      # 野生语料污染、AVSR 失配与消声室过拒双重陷阱审计
+│   ├── 02_TRIMODAL_FSM_AND_CLEAN_GATES.md                 # 零漂移解码、分段防抖、三模态状态机与四级真缺陷门控规范
+│   ├── 03_DYNAMIC_MIXING_AND_LOSS_MATH.md                 # 四态动态重混、防双混响 RIR、三路径遮挡与损失/评测数学规范
+│   ├── 04_MULTI_CORPUS_AND_A800_OPS.md                    # 跨语料四适配器、资产 Schema、版本溯源与双卡 A800 运维手册
+│   ├── 05_DEEP_RESEARCH_AND_CODE_AUDIT.md                 # 2022–2026 数据侧前沿综述与全库 21 项代码缺陷修复台账
+│   └── 06_V2_ROOT_CAUSE_FIXES_OCCLUSION_AND_RETENTION_AUDIT.md # v2.1 五大根因修复、7 组受控探针、300 条留存审计与 58 项单测清单
+├── outputs/audits/
+│   ├── v2_retention_audit_report.json                     # 300 条真实冷库样本逐级漏斗与好坏探针持久审计报告
+│   └── v2p1_clean_commit_verify.json                      # v2.1.0 洁净提交 30 条小样本冒烟与 commit hash 回执核验记录
+├── scripts/
+│   ├── download_models.py                                 # 模型权重核验与 InsightFace 拉取脚本封装
+│   ├── inspect_companion_corpora.py                       # 冷库辅助多模态语料盘点脚本封装
+│   ├── run_pilot_audit.py                                 # 小规模试跑审计脚本封装
+│   ├── run_corpus_curation.py                             # 生产级多语料分片提纯脚本封装
+│   ├── run_v2_retention_and_good_bad_audit.py             # 受控好坏样本探针与 300 条真实分片留存率持久审计执行脚本
+│   └── verify_e2e_training_step.py                        # 在线混音 + 损失前反向传播端到端冒烟验证脚本
+├── src/avtse_curator/
+│   ├── config.py                                          # 分层 YAML 加载、环境变量覆盖与 CuratorConfig.validate() 不变量校验
+│   ├── cli.py                                             # 5 个标准化 CLI 入口实现
+│   ├── io/
+│   │   ├── tos_conformed.py                               # 冷库 .tar os.pread 直读、项目暂存周转与 25fps/16kHz 零漂移解码
+│   │   ├── avspeech_meta.py                               # C 层前缀加速（23x）262 万行 CSV 锚点解析与坐标越界清洗
+│   │   ├── corpus_adapters.py                             # 四大跨语料适配器、关键帧 seek 子窗解码与直方图硬切检测
+│   │   └── companion_corpora.py                           # 多模态冷库语料免解包容量与角色盘点器
+│   ├── visual/
+│   │   ├── face_tracker.py                                # 精简三模块 InsightFace、锚点 Viterbi 防串人追踪与多特征硬切检测
+│   │   ├── cropper.py                                     # 无切镜分段零相位 Savitzky-Golay 防抖、112x112 裁剪、MAR 与真实遮挡分类
+│   │   ├── asd_sync.py                                    # 音节调制包络、全局 ±15 帧锁相与多说话人空间排他 ASD
+│   │   └── face_lip_bridge.py                             # GPU 零开销 112x112->88x88 原位唇部派生、GroupNorm 因果/双向全脸编码融合
+│   ├── audio/
+│   │   ├── dsp.py                                         # 20Hz 零相位高通、有效频宽、SWIPE 基频梳状抵消 BGM 检测与半汉宁窗
+│   │   ├── onnx_models.py                                 # Nemotron-3 混响免疫池化、ReDimNet2-Plus、Brouhaha 与单窗 DNSMOS 封装
+│   │   └── mask_purifier.py                               # 历史保留零相移维纳谱掩码工具模块（v2.1.0 准入门控已彻底停用）
+│   ├── pipeline/
+│   │   ├── state_machine.py                               # 双尺度宏岛声纹轨迹、25Hz 8 态仲裁 FSM 与无切镜多短语/锁定后遮挡提取
+│   │   ├── quality_gates.py                               # 自然混响无损保留四级真缺陷门控与 TIER_GOLD / TIER_SILVER 分级
+│   │   └── curator_worker.py                              # GPU 分片执行器、正负资产物理隔离、48 列 Parquet 与 .done.json 提交溯源
+│   ├── dataset/
+│   │   ├── rir_acoustics.py                               # 有界预延迟（<=2.0ms）同室 3D 鞋盒 RIR 与早期 50ms 单位范数切分
+│   │   ├── visual_augment.py                              # 对称乒乓回放、闭嘴微动合成、微失步抖动与三路径护眼唇部遮挡
+│   │   └── longform_mixer.py                              # LongFormAVTSEDataset 四态长序列组装、C50<15dB 防双混响门与批整理
+│   └── losses/
+│       ├── silence_aware_loss.py                          # FP32 AMP 安全 SilenceAwareAVTSELoss 与 160ms 爆破音保持施密特静音门
+│       └── metrics.py                                     # 长视频四态评测指标与全零静音估计 -30.0 dB SI-SDR 防虚高守卫
+└── tests/                                                 # 14 个回归测试模块（共 58 项 pytest 单元测试）
+```
+
+### 全部 14 个测试模块职责与用例数矩阵（总计 `58` 项）
+
+| 测试文件名 | 用例数 | 核心验证职责与防回归红线 |
+| :--- | ---: | :--- |
+| `tests/test_config_and_io_boundaries.py` | `6` | 配置物理不变量校验、通用非 AVSpeech 文件名解析、CSV 前缀加速与子窗口关键帧 `seek` 解码 |
+| `tests/test_visual_and_adapters.py` | `7` | 重叠框去重、`2d106det` 106 点实证唇部坐标拓扑、锚点 Viterbi 抗大框篡位、Savitzky-Golay 防抖与 JSONL 切镜 |
+| `tests/test_face_lip_bridge.py` | `4` | `112×112 -> 88×88` 原位唇部几何映射、黑屏零偏置保护、双流桥接前反向梯度及 `causal=True` 严格零未来泄漏 |
+| `tests/test_dsp_and_gates.py` | `7` | `20 Hz` 零相位高通、`16k` vs `8k` 伪升采样频宽鉴别、半汉宁端点归零、持续伴奏拦截与四级门控分级 |
+| `tests/test_trimodal_fsm.py` | `3` | 声纹一票否决捕获非发声唇动硬负例、`±120 ms` 保护领、轮流对话隔离主持人串音与空/异常输入边界 |
+| `tests/test_fix1_vad_sv_trajectory.py` | `3` | 单人混响 `10 ms` 伪尖峰抑制 vs 真实双人串音检出、多短语停顿无稀释声纹注册、零间隔/停顿换人否决 |
+| `tests/test_fix2_asd_av_sync.py` | `4` | `95%` 满占空比带混响语音高同步零误拒、`+320 ms` 音画错位检出、静态唇 B-roll 配音拦截、呼吸停顿同步保持 |
+| `tests/test_fix3_cuts_trimming_and_real_occlusion.py` | `3` | 镜头跳切检出与分段防抖零拖影、首尾串音修剪与呼吸停顿桥接、锁定后转身/挡嘴持续独白保留与事件标注 |
+| `tests/test_fix4_natural_reverb_quality_gates.py` | `2` | 带自然房间混响与长元音泛音样本无损准入（零波形修改）、四类真缺陷规范标签精确拒收 |
+| `tests/test_fix5_occlusion_and_rir_guard.py` | `2` | 三路径遮挡上半脸 `[0:0.50H]` 护眼零渗漏与 `>5s` 跨度追踪、`C50 < 15.0 dB` 防双重混响 RIR 守卫与数据集分层采样 |
+| `tests/test_pipeline_version_and_done_commit_hash.py` | `2` | `pipeline.version == "2.1.0"` 与 `.done.json` 40 位 `engine_commit_hash` 记录、原始 VAD 防掩盖音画错位标签 |
+| `tests/test_longform_mixer_and_rir.py` | `6` | 乒乓循环消除零帧差捷径、预延迟 `<= 2.0 ms` RIR、单说话人池防自混拒斥、同说话人静默脸锁定与静音段零真值 |
+| `tests/test_silence_aware_loss_and_metrics.py` | `6` | 100% 全静音 Batch 零 `NaN`、`bfloat16` 零点梯度有限、`160 ms` 爆破音保持、四态尾窗 `FER` 及**全零输出 `-30 dB` `SI-SDR` 守卫** |
+| `tests/test_cold_storage_integration_a800.py` | `3` | `dev_a800_2gpus` 冷库 `.tar` `os.pread` 零漂移解码、262 万行 CSV `<0.3s` 加载、真实 GPU 端到端提纯与 `.neg.npz` 隔离 |
+
+## 6. 全量 YAML 配置参数逐项字典（与 `configs/*.yaml` 100% 对齐）
+
+以下完整列出 `configs/default.yaml` 与 `configs/dev_a800_2gpus.yaml` 中的每一个真实配置键：
+
+### 6.1 `pipeline`、`hardware`、`paths` 与 `models`
+
+| 参数路径 | `default.yaml` 默认值（`dev_a800_2gpus.yaml` 覆盖项已标注） | 精确物理含义与硬性约束 |
 | :--- | :--- | :--- |
-| `platinum_min_dur_s` | `1.2` | Pass-1 白金声纹自举要求的最短极高置信度发声累计时长（秒）。 |
-| `platinum_asd_min` / `platinum_other_asd_max` | `0.80` / `0.15` | 白金自举帧要求的目标 ASD 下限与同框旁人最大 ASD 上限。 |
-| `platinum_vad_min` / `platinum_ovl_max` / `platinum_sync_min` | `0.75` / `0.12` / `0.65` | 白金自举帧要求的语音活动度、最大重叠上限与最低音画锁相度。 |
-| `state_a_clean.{vad_min, ovl_max, asd_min, sync_min, sv_min}` | `0.55, 0.28, 0.60, 0.50, 0.52` | Pass-2 判定 `STATE_A_CLEAN`（单人纯净发声）的五维联合门控阈值。 |
-| `state_a_overlap.{ovl_min, asd_min, sync_min, sv_min}` | `0.28, 0.68, 0.48, 0.48` | 判定 `STATE_A_OVERLAP`（目标说话同时存在旁人重叠，绝不进干声池）的阈值。 |
-| `state_b_static.{vad_max, asd_max}` | `0.25, 0.25` | 判定环境安静且目标人闭嘴静默（`STATE_B_STATIC`）的上限。 |
-| `state_b_hard.{vad_min, ovl_single_max, sv_veto_max, sync_veto_max, sv_ambig_max, mar_diff_motion_min}` | `0.45, 0.25, 0.34, 0.32, 0.44, 0.015` | **声纹否决核心参数**：当背景有人说话（`vad>=0.45`）但声纹余弦 `<0.34` 时一票否决为画外旁人语音；若此时目标唇动速度 `>=0.015` 则捕获为 `STATE_B_HARD_MOTION` 非发声唇动硬负例。 |
-| `state_c_occluded.{vad_min, ovl_max, sv_min}` | `0.55, 0.25, 0.58` | 画面人脸短暂遮挡但声纹确认目标人仍在持续独白（`STATE_C_OCCLUDED`）。 |
-| `guard_collar_frames` | `3` | 发音预备期与收尾期保护领（`±3 帧 = ±120 ms`），腐蚀相邻 `State B` 负样本边界转入隔离态。 |
-| `min_state_a_frames` / `fill_state_a_gap_frames` | `5` / `3` | 最短有效发声段（`200 ms`）与词内爆破音短暂闭塞桥接上限（`<=120 ms` 自动闭合）。 |
-| `min_state_b_frames` | `10` | 纳入静默负样本池的最短连续区间长度（`10 帧 = 400 ms`）。 |
+| `pipeline.version` | `"2.1.0"` | 管线协议版本号，写入 `.done.json`，版本不一致自动触发续跑重算 |
+| `pipeline.video_fps` | `25` | 全局统一视频帧率（`40.0 ms/帧`） |
+| `pipeline.audio_sample_rate` | `16000` | 全局统一单声道音频采样率（Hz） |
+| `pipeline.samples_per_video_frame` | `640` | 每视频帧精确采样点数，强制校验 `16000 == 25 * 640` |
+| `pipeline.normalize_audio` | `false` | **必须为 `false`**（设为 `true` 启动即报错），严禁局部独立幅度归一化 |
+| `hardware.num_gpus` | `2`（`dev_a800_2gpus.yaml`） | 服务器可用 GPU 数量 |
+| `hardware.io_prefetch_workers` | `8`（`dev_a800_2gpus.yaml`） | I/O 并发预取线程数 |
+| `hardware.ort_gpu_mem_limit_gb` | `6.0`（`dev_a800_2gpus.yaml`） | 单个 ONNXRuntime CUDA Session 显存池上限（GiB） |
+| `paths.tos_conformed_root` | `"/aispeech-cfs/.../avspeech_scaled_v1/conformed"` | 只读冷库 161 卷 `.tar` 与 `.members.jsonl.gz` 根目录 |
+| `paths.avspeech_annotations_dir` | `"/root/group-shared/voiceprint/data/multimodal/avspeech/annotations"` | 官方 `avspeech_{train,test}.csv` 目录 |
+| `paths.companion_multimodal_root` | `"/aispeech-cfs/voiceprint/data/multimodal"` | 多模态辅助冷库根目录 |
+| `paths.shm_staging_dir` | `"/root/group-shared/voiceprint/work/avtse_engine_staging"` | 项目持久流式解码暂存区（严禁指向系统临时目录或内存盘） |
+| `paths.min_shm_free_mb` | `4096` | 启动前暂存区所在磁盘最低可用空间门槛（MiB） |
+| `paths.output_root` | `"./outputs/avtse_curated_v2"`（服务器覆盖至 `/root/group-shared/.../avtse_curated_v2`） | 提纯台账与资产输出根目录 |
+| `models.nemotron3_diar_onnx` | `".../nemotron-3-diarization-onnx/onnx/model.onnx"` | `Nemotron-3` 10ms 8 说话人分离/重叠检测 ONNX 模型 |
+| `models.redimnet2_plus_onnx` | `".../redimnet2-plus-onnx/speaker/redimnet2_plus_fp32.onnx"` | `ReDimNet2-Plus` 192 维声纹编码器 ONNX 模型 |
+| `models.brouhaha_onnx` | `".../tier_a_2026/brouhaha.onnx"` | `Brouhaha` 语音段物理 `SNR` 与清晰度 $C_{50}$ 估计 ONNX 模型 |
+| `models.silero_vad_onnx` | `".../tier_a_2026/silero_vad_v6.3.onnx"` | 可选备用 `Silero VAD v6.3` ONNX 模型 |
+| `models.dnsmos_primary_onnx` / `dnsmos_p808_onnx` | `".../DNSMOS/sig_bak_ovr.onnx"` / `".../model_v8.onnx"` | ITU-T P.835 与 P.808 音质打分 ONNX 模型（仅作元数据记录，不作拒收门槛） |
+| `models.insightface_root` / `talknet_asd_ckpt` | `".../avtse_engine/insightface"` / `".../pretrain_AVA.model"` | `InsightFace buffalo_l` 根目录与可选 ASD 参考权重路径 |
 
-### 5.5 `quality_gates`（五级金/银干声准入漏斗）
+### 6.2 `visual` 与 `arbitration_fsm`
 
-| 参数路径 | `tier_gold` 默认值 | `tier_silver` 默认值 | 物理含义 |
-| :--- | :--- | :--- | :--- |
-| `hpf_cutoff_hz` | `20.0` (全局) | `20.0` (全局) | 4 阶零相位高通截止频率（Hz），滤除次声波与麦克风直流偏置。 |
-| `min_eff_bandwidth_hz` | `7200.0` | `6800.0` | 有效高频截止频率下限（拦截 `8 kHz` 窄带电话录音伪升采样至 `16 kHz`）。 |
-| `max_clipping_ratio` | `0.0005` | `0.001` | 波形削顶失真（$|x| \ge 0.995$）最大允许占比。 |
-| `max_bgm_enr_db` | `-22.0` | `-12.0` | 背景伴奏/非人声能量比上限（dB）；金池严卡 `<= -22 dB` 原样只读保留，银池 `-22 ~ -12 dB` 走零相移谱掩码净化。 |
-| `max_overlap_ratio` | `0.0` | `0.02` | 最长纯净发声区间内允许的多说话人重叠帧占比（金池严格 `0%` 零串音）。 |
-| `min_sliding_sv_cos` | `0.82` | `0.75` | 纯净区间内滑窗声纹与白金锚点的最低余弦相似度下界。 |
-| `min_purified_sv_cos` | N/A (不净化) | `0.85` | **银池强制保真门控**：零相移掩码净化前后波形的 `ReDimNet2-Plus` 声纹余弦必须 `>= 0.85`。 |
-| `min_brouhaha_snr_db` | `25.0` | `18.0` | `Brouhaha` 实测语音段最低物理信噪比（dB）。 |
-| `min_brouhaha_c50_db` | `18.0` | `12.0` | `Brouhaha` 早期混响清晰度 $C_{50}$（dB），防止原片自带重混响再叠加合成 RIR 造成双重混响。 |
-| `min_dnsmos_bak` / `sig` / `ovrl` | `4.10 / 3.50 / 3.40` | `3.80 / 3.20 / 3.20` | ITU-T P.835 三维音质门槛（核心严卡背景洁净度 `BAK`）。 |
-
-### 5.6 `dynamic_mixing` & `loss`（15s~45s 四态在线混音与静音感知损失）
-
-| 参数路径 | 默认值 | 含义与调参影响 |
+| 参数路径 | 默认值 | 精确物理含义与调参影响 |
 | :--- | :--- | :--- |
-| `dynamic_mixing.episode_min_s` / `episode_max_s` | `15.0` / `45.0` | 在线合成单条连续多轮训练序列的时长采样区间（秒）。 |
-| `dynamic_mixing.crossfade_ms` | `20.0` | 话轮拼接处的半汉宁平滑淡入淡出时长（ms），消除拼接点频谱毛刺捷径。 |
-| `dynamic_mixing.target_ratio_{ss, sq, qs, qq}` | `0.42, 0.23, 0.23, 0.12` | 四态帧长目标配比（总计 `65%` 有声正例 + `35%` 目标不说话静音反例）。 |
-| `dynamic_mixing.interferer_count_probs` | `[0.75, 0.20, 0.05]` | `SS / QS` 状态下并发叠加 `1、2、3` 名不同身份干扰说话人的采样概率分布。 |
-| `dynamic_mixing.sir_db_range` / `snr_db_range` | `[-10.0, 15.0]` / `[-5.0, 20.0]` | 目标对干扰人信干比 `SIR`（dB）与对环境噪声信噪比 `SNR`（dB）采样范围。 |
-| `dynamic_mixing.qs_hard_lip_motion_prob` | `0.30` | `QS` 静默区间注入同说话人反序/失步非发声唇动硬负例的概率。 |
-| `dynamic_mixing.av_jitter_prob` / `av_jitter_max_frames` | `0.50` / `3` | `50%` 概率施加 `[-3, +3]` 帧（`±120 ms`）全局音画微失步抖动，强化真实设备容错。 |
-| `dynamic_mixing.visual_occlusion_prob` / `full_visual_dropout_prob` | `0.35` / `0.10` | 正交施加局部嘴部遮挡/短暂掉帧的概率（`35%`）及其中整段黑屏的概率（`10%`）。 |
-| `dynamic_mixing.rir.{enabled, rt60_range_s, early_reflection_ms}` | `true, [0.15, 0.70], 50.0` | 开启 3D 同室多声源混响仿真，$RT_{60} \in [0.15, 0.70]\text{ s}$，真值保留直达声 + 前 `50 ms` 早期反射。 |
-| `loss.stft_weight` / `stft_compress_exp` | `0.5` / `0.3` | 幂律压缩复数 STFT 损失权重与压缩指数（`0.3` 次幂均衡清辅音高频能量）。 |
-| `loss.silent_weight` / `silent_soft_floor` | `0.05` / `0.00031622776` | 静音对数能量惩罚权重及 `-35 dB`（$10^{-3.5}$）混合能量软地板系数。 |
-| `loss.pvad_bce_weight` / `eps` | `0.20` / `1.0e-8` | 并联 `25 Hz` 目标发声检测头 `BCE` 权重与数值稳定常数。 |
+| `visual.crop_size` / `mouth_roi_size` | `112` / `88` | 落盘对齐全脸 RGB 尺寸（`112×112`）与内部辅助唇部灰度 ROI 尺寸（`88×88`） |
+| `visual.savgol_window_frames` / `savgol_polyorder` | `9` / `2` | 无切镜可见段内零相位 Savitzky-Golay 上脸刚性平滑窗长（`360 ms`）与多项式阶数 |
+| `visual.anchor_max_norm_dist` | `0.28` | 首段候选人脸中心距官方 `(face_x, face_y)` 最大允许归一化欧氏距离 |
+| `visual.viterbi_switch_penalty` | `0.35` | Viterbi 跨身份跳变惩罚 $\lambda_{\text{sw}}$ |
+| `visual.duplicate_box_cos_thresh` | `0.92` | 同帧重叠检测框身份余弦去重阈值 |
+| `visual.min_valid_face_ratio` | `0.85` | 目标人脸有效在场率参考下限 |
+| `arbitration_fsm.platinum_min_dur_s` | `1.2` | Pass-1 白金声纹自举要求的最短累计高置信时长（秒） |
+| `arbitration_fsm.platinum_{asd_min, other_asd_max, vad_min, ovl_max, sync_min}` | `0.65, 0.20, 0.65, 0.18, 0.52` | Pass-1 白金声纹自举帧五维筛选门限 |
+| `arbitration_fsm.state_a_clean.{vad_min, ovl_max, asd_min, sync_min, sv_min}` | `0.55, 0.28, 0.48, 0.44, 0.46` | Pass-2 判定 `STATE_A_CLEAN` 单人纯净发声帧的五维门限 |
+| `arbitration_fsm.state_a_overlap.{ovl_min, asd_min, sync_min, sv_min}` | `0.28, 0.68, 0.48, 0.48` | 判定 `STATE_A_OVERLAP` 目标发声伴随旁人重叠的门限 |
+| `arbitration_fsm.state_b_static.{vad_max, asd_max}` | `0.25, 0.25` | 判定 `STATE_B_STATIC` 环境安静且目标静默的上限 |
+| `arbitration_fsm.state_b_hard.{vad_min, ovl_single_max, sv_veto_max, sync_veto_max, sv_ambig_max, mar_diff_motion_min}` | `0.45, 0.25, 0.34, 0.32, 0.44, 0.015` | 声纹一票否决（`<0.34`）与同步否决参数，按唇动能量 `>=0.015` 拆分为 `STATE_B_HARD_MOTION` 硬负例与 `STILL` |
+| `arbitration_fsm.state_c_occluded.{vad_min, ovl_max, sv_min}` | `0.55, 0.25, 0.58` | 目标锁定后短暂转身/挡嘴但声纹确认持续独白（`STATE_C_OCCLUDED`）门限 |
+| `arbitration_fsm.{guard_collar_frames, min_state_a_frames, fill_state_a_gap_frames, min_state_b_frames}` | `3, 5, 3, 10` | `±120 ms` 发音保护领、`200 ms` 最短发声段、`<=120 ms` 爆破音闭塞桥接与 `400 ms` 最短负例段 |
 
-## 6. Conda 环境安装与模型权重绑定
+### 6.3 `quality_gates`、`dynamic_mixing` 与 `loss`
+
+| 参数路径 | 默认值 | 精确物理含义与调参影响 |
+| :--- | :--- | :--- |
+| `quality_gates.hpf_cutoff_hz` | `20.0` | 4 阶零相位高通截止频率（Hz），滤除次声波与直流偏置 |
+| `quality_gates.stage1_signal.{min_active_speech_sec, min_active_rms_dbfs, max_clipping_ratio, min_eff_bandwidth_hz}` | `1.20, -48.0, 0.0020, 6400.0` | 第 1 级物理信号门控：最短有效语音时长、最低音量、最大削顶率与最低有效频宽 |
+| `quality_gates.stage2_visual.{min_face_presence_ratio, anchor_max_norm_dist}` | `0.85, 0.28` | 第 2 级视觉门控：扣除遮挡独白后的最低人脸在场率与最大锚点偏差 |
+| `quality_gates.stage3_av_sync.{min_av_sync_mean, min_asd_target_mean}` | `0.42, 0.42` | 第 3 级音唇同步门控：最低平均同步度与目标 ASD 得分 |
+| `quality_gates.stage4_purity.{max_overlap_ratio, max_boundary_overlap, max_competitor_asd_mean, min_sliding_sv_cos, max_bgm_enr_db, min_hard_snr_db}` | `0.05, 0.38, 0.35, 0.42, -14.0, 5.0` | 第 4 级单人纯净度门控：重叠率、起止边界重叠、竞争脸 ASD、滑窗声纹下界、SWIPE 伴奏上限与极端低信噪比下限 |
+| `quality_gates.tier_gold.{min_eff_bandwidth_hz, max_clipping_ratio, max_bgm_enr_db, max_overlap_ratio, min_sliding_sv_cos, min_face_presence_ratio, min_av_sync_mean, min_brouhaha_snr_db}` | `7000.0, 0.0005, -18.0, 0.0, 0.52, 0.95, 0.55, 16.0` | 准入样本晋升 `TIER_GOLD` 的 8 项无损高标条件（未达高标但无真缺陷者归入 `TIER_SILVER`） |
+| `dynamic_mixing.{episode_min_s, episode_max_s, crossfade_ms}` | `15.0, 45.0, 20.0` | 在线合成单条长序列时长采样范围（秒）与话轮拼接半汉宁淡入淡出时长（ms） |
+| `dynamic_mixing.target_ratio_{ss, sq, qs, qq}` | `0.42, 0.23, 0.23, 0.12` | 四象限时间轴目标配比（`65%` 有声 + `35%` 目标静默反例） |
+| `dynamic_mixing.{interferer_count_probs, sir_db_range, snr_db_range}` | `[0.75, 0.20, 0.05], [-10.0, 15.0], [-5.0, 20.0]` | `1/2/3` 名异说话人干扰概率、信干比（dB）与信噪比（dB）均匀采样区间 |
+| `dynamic_mixing.{qs_hard_lip_motion_prob, av_jitter_prob, av_jitter_max_frames}` | `0.30, 0.50, 3` | `QS` 非发声唇动硬负例概率（`30%`）与 `±3` 帧（`±120 ms`）全局音画微失步概率 |
+| `dynamic_mixing.{post_lock_occlusion_prob, visual_occlusion_prob, full_visual_dropout_prob}` | `0.65, 0.35, 0.10` | **锁定后三路径分层遮挡触发概率（`65%`）**及常规遮挡/黑屏参数 |
+| `dynamic_mixing.rir.{enabled, rt60_range_s, early_reflection_ms, natural_reverb_c50_guard_db}` | `true, [0.15, 0.70], 50.0, 15.0` | 3D 同室 RIR 开关、$RT_{60}$ 范围、早期反射真值窗（`50 ms`）与**防双重混响 $C_{50}$ 守卫门限（`15.0 dB`）** |
+| `loss.{stft_weight, stft_compress_exp, silent_weight, silent_soft_floor, pvad_bce_weight, eps}` | `0.5, 0.3, 0.05, 0.00031622776, 0.20, 1.0e-8` | `SilenceAwareAVTSELoss` 复数谱权重、幂指数、静音权重、`-35 dB` 软地板与 `pVAD` BCE 权重 |
+
+## 7. 环境部署、模型权重绑定与 5 大 CLI 命令及审计脚本参考手册
+
+### 7.1 环境激活与模型权重核验
+
+所有临时目录、流式暂存区与测试目录严格绑定在代码仓或 `/root/group-shared/` 项目持久目录内：
 
 ```bash
 cd /root/code/github_repos/avtse-data-engine
-bash env/setup_env.sh
-conda activate avtse-data-engine
+source /root/miniforge3/bin/activate avtse-data-engine
+mkdir -p /root/code/github_repos/avtse-data-engine/.tmp /root/group-shared/voiceprint/work/avtse_engine_staging
+export TMPDIR=/root/code/github_repos/avtse-data-engine/.tmp
 
-# 校验 ONNX 模型池与 InsightFace buffalo_l 权重
+pip install -e . --no-deps --no-build-isolation
 avtse-download-models --config configs/dev_a800_2gpus.yaml
 ```
 
-## 7. 跨数据集离线提纯与在线训练接入实战指南
+### 7.2 5 大标准化 CLI 命令与审计脚本全参数参考
 
-### 7.1 四种多语料适配器提纯命令
+1. **`avtse-download-models`**：核验 6 项 ONNX 模型文件完整性，加 `--fetch-insightface` 可自动拉取并初始化 `InsightFace buffalo_l` 三子网。
+2. **`avtse-inspect-corpora [--config YAML] [--out-json PATH]`**：免解包扫描多模态冷库各语料（`CANDOR`、`RoomReader`、`UniTalk-ASD`、`Real-World-AVSE`、`AudioSet-Strong`）归档数、字节容量与角色定义。
+3. **`avtse-curate-corpus`（同构试跑入口 `avtse-pilot-audit`）**：
+   - 支持参数：`--config`、`--corpus-type {avspeech_conformed,directory_tree,longform_dialog,jsonl_manifest}`、`--corpus-name`、`--source-path`、`--volume-label`、`--max-clips`、`--device-id`、`--out-dir`（必填）、`--save-assets`、`--resume`。
 
 ```bash
-# 1) AVSpeech 冷库 conformed 免解压直读（支持 --resume 断点幂等续跑）
-mkdir -p /root/group-shared/voiceprint/work/avtse_engine_tmp
-export TMPDIR=/root/group-shared/voiceprint/work/avtse_engine_tmp
-avtse-curate-corpus \
-  --config configs/dev_a800_2gpus.yaml \
-  --corpus-type avspeech_conformed \
-  --corpus-name avspeech \
-  --volume-label train-00-01 \
-  --device-id 0 \
-  --save-assets \
-  --resume \
-  --out-dir /root/group-shared/voiceprint/data/multimodal/multimodal/audio-visual/derived/avtse_curated_v2/avspeech
+# 双卡并行提纯 AVSpeech 严格说话人隔离的训练卷与测试卷（支持 --resume 幂等断点续跑）
+export TMPDIR=/root/code/github_repos/avtse-data-engine/.tmp
+OUT_DIR=/root/group-shared/voiceprint/data/multimodal/multimodal/audio-visual/derived/avtse_curated_v2
 
-# 2) VoxCeleb2 / VoxBlink2 / LRS3 目录树模式
-avtse-curate-corpus \
-  --config configs/dev_a800_2gpus.yaml \
-  --corpus-type directory_tree \
-  --corpus-name voxceleb2 \
-  --source-path /path/to/voxceleb2/dev/mp4 \
-  --device-id 0 \
-  --save-assets \
-  --resume
+avtse-curate-corpus --config configs/dev_a800_2gpus.yaml --corpus-type avspeech_conformed \
+  --corpus-name avspeech --volume-label train-00-01 --device-id 0 --save-assets --resume \
+  --out-dir ${OUT_DIR}/avspeech_train &
 
-# 3) CANDOR / RoomReader 30min+ 长对话自动滑窗切分提纯模式（longform_dialog）
-avtse-curate-corpus \
-  --config configs/dev_a800_2gpus.yaml \
-  --corpus-type longform_dialog \
-  --corpus-name candor \
-  --source-path /path/to/candor_videos \
-  --device-id 1 \
-  --save-assets \
-  --resume
-
-# 4) 任意自定义 JSONL 多模态清单（支持 window_start_sec / window_end_sec 子区间提取）
-avtse-curate-corpus \
-  --config configs/dev_a800_2gpus.yaml \
-  --corpus-type jsonl_manifest \
-  --corpus-name real_world_avse \
-  --source-path manifests/real_world_avse.jsonl \
-  --device-id 1 \
-  --save-assets
+avtse-curate-corpus --config configs/dev_a800_2gpus.yaml --corpus-type avspeech_conformed \
+  --corpus-name avspeech --volume-label test-00-07 --device-id 1 --save-assets --resume \
+  --out-dir ${OUT_DIR}/avspeech_test &
+wait
 ```
 
-### 7.2 在训练框架（如 `avtse-trainer`）中同时接入 `112×112` 全脸与 `88×88` `AV-HuBERT` 唇部双流
+4. **`avtse-verify-e2e [--assets-dir DIR] [--episode-sec 16.0] [--batch-size 2]`**：端到端加载真实提纯资产组装四态序列，验证双流切片、`SilenceAwareAVTSELoss` 前反向梯度有限性、施密特迟滞门与四态评测输出。
+5. **`python scripts/run_v2_retention_and_good_bad_audit.py`**：在冷库真实样本上运行受控好坏探针与 300 条分片留存审计，持久写入 `/root/group-shared/voiceprint/exp/avtse_data_engine/audits/v2_retention_audit_report.json` 与仓库 `outputs/audits/`。
+
+## 8. 输出资产物理隔离协议、`.done.json` 溯源契约与 48 列 Parquet 全字典
+
+### 8.1 正负资产物理文件隔离协议（根绝脏音频混入训练池）
+
+- **金/银池纯净正样本（`TIER_GOLD` / `TIER_SILVER`）**：严格裁剪至无切镜纯净段 `[clean_f0 : clean_f1]`，成对落盘 `<safe_name>.target.wav`（`16 kHz` `PCM_16`）与 `<safe_name>.npz`（包含 **14 个精确键值**：`is_clean_target=True`、`group_id`、`face_rgb (T_c,112,112,3)`、`silent_face_rgb (T_b,112,112,3)`、`frame_states`、`full_frame_states`、`target_present`、`mar_curve`、`occlusion_type_25hz`、`occlusion_severity_25hz`、`brouhaha_c50_db`、`brouhaha_snr_db`、`clean_tier`、`voiceprint (192,)`）。
+- **被拒收但含有效 `State-B` 静默/动嘴反例切片（`REJECTED` 且 `neg_b_frames >= 10`）**：单独落盘为 **`<safe_name>.neg.npz`**（包含 **5 个键值**：`is_clean_target=False`、`group_id`、`silent_face_rgb`、`frame_states`、`voiceprint`），**绝不生成 `.target.wav`**。
+
+### 8.2 `<shard_label>.done.json` 版本与 Git 提交溯源契约
+
+每个分片原子重命名生成 `<shard_label>.curated.parquet` 后，同步写入 `<shard_label>.done.json`，包含 `pipeline_version`（`"2.1.0"`）、`engine_commit_hash`（40 位 Git SHA-1）、`engine_git_dirty`（生产分片要求 `false`）、`attempted_clips`、`processed_ok`、`tier_counts`、`usable_negative_span_clips`、`hard_lip_motion_negative_clips` 与 `parquet_sha256`。
+
+### 8.3 `<shard_label>.curated.parquet` 全部 48 列字段逐项字典（与 `curator_worker.py` 严格一致）
+
+| 列序号 | 列名 | 类型 | 物理含义与用途 |
+| ---: | :--- | :--- | :--- |
+| 1–7 | `corpus`, `clip_key`, `group_id`, `start_sec`, `end_sec`, `duration_s`, `num_frames_25hz` | `str / float / int` | 语料标识、样本唯一键、说话人聚类组 ID、源时间戳、原始总秒数与 `25 Hz` 总帧数 |
+| 8–12 | `clean_span_start_frame`, `clean_span_end_frame`, `clean_span_sec`, `active_speech_sec`, `occluded_speech_sec` | `int / float` | 提取出的最佳无切镜区间起止帧、区间跨度秒数、目标净发声秒数及锁定后遮挡发声秒数 |
+| 13–17 | `num_merged_phrases`, `num_clip_cuts`, `global_av_lag_frames`, `failed_stage`, `occlusion_events_json` | `int / str` | 桥接呼吸停顿合并短语数、硬切次数、全局音画延迟帧数、首败门控阶段及结构化遮挡事件 JSON |
+| 18–23 | `anchor_found`, `anchor_norm_dist`, `face_detector_backend`, `valid_face_ratio`, `max_competitor_faces`, `platinum_enrolled` | `bool / float / int / str` | 外部锚点提供标志、首段匹配距离、检测后端、全片人脸有效占比、同框最大竞争脸数与白金声纹注册标志 |
+| 24–26 | `clean_tier`, `used_phase_mask_purifier`, `reject_reasons_json` | `str / bool` | 准入等级（`TIER_GOLD`/`TIER_SILVER`/`REJECTED`）、净化器标志（`v2.1.0` 恒为 `False`）与拒收标签列表 |
+| 27–32 | `has_usable_negative_span`, `has_hard_lip_motion_negative`, `state_a_clean_sec`, `state_b_negative_sec`, `state_ratios_json`, `spans_json` | `bool / float / str` | 可用 `State-B` 负例标志、非发声唇动硬负例标志、正负累计秒数、8 态占比 JSON 与连续状态区间 JSON |
+| 33–40 | `eff_bandwidth_hz`, `clipping_ratio`, `bgm_enr_db`, `overlap_ratio`, `min_sliding_sv_cos`, `purified_raw_sv_cos`, `brouhaha_snr_db`, `brouhaha_c50_db` | `float / null` | 有效频宽、削顶率、SWIPE 伴奏能量比、段内重叠率、滑窗最低声纹余弦、保真余弦、物理 `SNR` 与清晰度 $C_{50}$（供在线防双混响门读取） |
+| 41–44 | `dnsmos_sig`, `dnsmos_bak`, `dnsmos_ovrl`, `dnsmos_p808` | `float` | ITU-T P.835 三维音质与 P.808 评分（仅作声学分布统计，绝不作拒收门槛） |
+| 45–48 | `mp4_sha256`, `wav_sha256`, `asset_pack`, `elapsed_ms` | `str / float` | 源音视频双 SHA-256 校验和、关联资产文件名（`.npz` 或 `.neg.npz`）与单条 GPU 提纯耗时（ms） |
+
+## 9. 与下游训练框架（`avtse-trainer`）的双流桥接、混响守卫与遮挡元数据对接指南
 
 ```python
 import torch
 from torch.utils.data import DataLoader
 from avtse_curator.dataset import LongFormAVTSEDataset, collate_avtse_batch
-from avtse_curator.losses import InferenceSilenceGateAndMemoryAnchor, SilenceAwareAVTSELoss
+from avtse_curator.losses import SilenceAwareAVTSELoss
 from avtse_curator.visual import DualStreamFaceLipFusionBridge
 
+# clean_items 须携带从 .npz 读取的 brouhaha_c50_db 与 real_occlusion_{type,severity}_25hz
 dataset = LongFormAVTSEDataset(
-    clean_pool=clean_items,               # >= 2 个不同 speaker_group_id 的金/银池样本
-    silent_face_pool=neg_face_clips,      # 来自 *.neg.npz 与正样本附属 State-B 的真实静默人脸
-    noise_pool=noise_clips,
-    epoch_length=10000,
+    clean_pool=clean_items,                  # 至少包含 >= 2 个独立 speaker_group_id
+    silent_face_by_speaker=silent_by_spk,    # 严格按 speaker_group_id 索引同说话人静默脸
+    epoch_length=1000,
 )
-loader = DataLoader(dataset, batch_size=4, num_workers=8, collate_fn=collate_avtse_batch)
+loader = DataLoader(dataset, batch_size=4, num_workers=4, collate_fn=collate_avtse_batch)
 
-# DualStreamFaceLipFusionBridge 在 GPU 上自动把 (B, T, 3, 112, 112) 拆分为
-# (1) 88x88 AV-HuBERT 标准归一化唇部流 + (2) 112x112 GroupNorm 全脸运动学流 + (3) 遮挡可见度门控
-visual_frontend = DualStreamFaceLipFusionBridge(
-    lip_backbone=pretrained_avhubert_backbone,
+bridge = DualStreamFaceLipFusionBridge(
+    lip_backbone=avhubert_backbone,
     lip_dim=1024,
     face_dim=256,
-    fused_dim=512,
+    fused_dim=384,
     freeze_lip_backbone=True,
-    causal=False,                         # 流式因果小模型设为 causal=True 即可保证零未来帧泄漏
+    causal=False,                            # 流式因果模型设为 causal=True 即可严格零未来帧泄漏
 ).cuda()
 criterion = SilenceAwareAVTSELoss().cuda()
 
 for batch in loader:
-    mix_wav = batch["mixture_audio"].cuda()       # (B, T_samples)
-    tar_wav = batch["target_audio"].cuda()        # (B, T_samples), QS/QQ 区间严格等于 0.0
-    tar_vid = batch["target_video"].cuda()        # (B, T_frames, 3, 112, 112)
-    tar_pvad = batch["target_pvad"].cuda()        # (B, T_frames)
+    mix_wav = batch["mixture_audio"].cuda()              # (B, T_s)
+    tar_wav = batch["target_audio"].cuda()               # (B, T_s), QS/QQ 区间严格恒为 0.0
+    tar_vid = batch["target_video"].cuda()               # (B, T_f, 3, 112, 112)
+    occ_sev = batch["occlusion_severity_25hz"].cuda()    # (B, T_f) 锁定后帧级遮挡严重度 [0, 1]
+    tar_pvad = batch["target_pvad"].cuda()               # (B, T_f)
     valid_f = batch["valid_frames_25hz"].cuda()
 
-    vis_out = visual_frontend(tar_vid, valid_frames_25hz=valid_f)
-    est_wav, pred_pvad_logits = separator_backbone(mix_wav, vis_out["visual_embedding_25hz"])
-
-    losses = criterion(
-        est_wav,
-        tar_wav,
-        mix_wav,
-        tar_pvad,
-        pred_pvad_logits_25hz=pred_pvad_logits,
-        valid_frames_25hz=valid_f,
-    )
+    vis_out = bridge(tar_vid, valid_frames_25hz=valid_f)
+    est_wav, pvad_logits = separator_net(mix_wav, vis_out["visual_embedding_25hz"])
+    losses = criterion(est_wav, tar_wav, mix_wav, tar_pvad, pred_pvad_logits_25hz=pvad_logits, valid_frames_25hz=valid_f)
     losses["loss"].backward()
 ```
 
-## 8. 输出资产协议与 38 列 Zstd Parquet Schema
+## 10. 双卡 A800 服务器（`dev_a800_2gpus`）性能基准、实测留存率演进总表与 58 项测试回归指南
 
-当开启 `--save-assets` 时，`assets/` 目录下采取**严格正负物理文件隔离协议**，从根源上杜绝误加载脏音频：
-- **金/银池纯净正样本（`TIER_GOLD` / `TIER_SILVER`）**：裁剪至 `100% STATE_A_CLEAN` 区间，成对保存 `<safe_key>.npz`（含 `face_rgb (T_clean, 112, 112, 3)`、`clean_span_frames`、`is_clean_target=True` 及同人 `silent_face_rgb`）与 `<safe_key>.target.wav`（`16 kHz` `PCM_16` 纯净单人干声）。
-- **纯静默/非发声唇动负样本切片（`REJECTED` 但捕获到有效 `State B` 反例）**：仅保存 **`<safe_key>.neg.npz`**（含 `silent_face_rgb`、`is_clean_target=False`），**绝不生成 `.target.wav`**。
+### 10.1 冷存储真实 `AVSpeech` 历次实测留存率演进总表（100% 服务器 `.done.json` 实测核验）
 
-每个分卷同时原子落盘 `<shard>.curated.parquet`（38 列 Zstd 压缩台账，含 `clean_tier`、`reject_reasons_json`、`eff_bandwidth_hz`、`bgm_enr_db`、`overlap_ratio`、`min_sliding_sv_cos`、`purified_raw_sv_cos`、`brouhaha_snr_db`、`brouhaha_c50_db`、`dnsmos_{sig,bak,ovrl,p808}`、`state_ratios_json`、`spans_json` 与源媒体双 `SHA-256`）及 `<shard>.done.json` 完整性回执。
+| 演进批次与版本 | 引擎 Commit Hash | 评测冷库分片范围 | 尝试样本数 | `TIER_GOLD` | `TIER_SILVER` | 准入总数 | **真实实测留存率** | 可用 `State-B` 负例切片 | 关键诊断说明 |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`v1.0.0` 初版（未修复）** | `b54faf5` (pre-fix) | `train-00-01_n200`, `train-02-03_n200`, `test-00-07_n200` | `600` | `0` | `0` | `0` | **`0.00%`** | `172` | 混响伪重叠、`P15` 坍缩、长元音误判 BGM 与 `C50/BAK` 级联过拒 |
+| **`v1.0.0-patched` 中间态** | 未记录该字段 | `train_v2_{00..08}` (`750`) + `test_v2_{00,08}` (`250`) | `1,000` | `21` (`2.10%`) | `184` (`18.40%`) | `205` | **`20.50%`** | `171` | `train 153/750 = 20.40%` (`15G+138S`)，`test 52/250 = 20.80%` (`6G+46S`) |
+| **`v2.0.0` 五项根因修复 300 条全量审计** | `b54faf5` + 5 fixes | `avspeech_train-00-01_n200` (`200`) + `avspeech_test-00-07_n100` (`100`) | `300` | `62` (`20.67%`) | `17` (`5.67%`) | `79` | **`26.33%`** | `196` | `train 46/200 = 23.00%` (`35G+11S`)，`test 33/100 = 33.00%` (`27G+6S`)；**`74/79` 准入样本 `DNSMOS BAK < 3.80`** |
+| **`v2.1.0` 洁净提交小样本冒烟复核** | `45ce1e48b6367ea8a8046cec3e566c85df6328c9` (`dirty=false`) | `avspeech_train-00-01_n20_v2p1` (`20`) + `avspeech_test-00-07_n10_v2p1` (`10`) | `30` | `10` (`33.33%`) | `2` (`6.67%`) | `12` | **`40.00%`** | `21` | `train 8/20 = 40.00%`，`test 4/10 = 40.00%`（**注：仅基于 30 条小样本冒烟验证，统计意义有限，大样本基准以 300 条 `26.33%` 为准**） |
 
-## 9. 双 A800 服务器（`dev_a800_2gpus`）测试、性能与实测基准
-
-在 `dev_a800_2gpus`（2× NVIDIA A800-SXM4-80GB, 128 核 Xeon 8336C, 463 GiB RAM）上运行全量 `57` 项回归测试（所有临时目录与 `--basetemp` 严格置于仓库或 `/root/group-shared/` 项目目录内）：
+### 10.2 全量 `58` 项回归测试标准执行命令
 
 ```bash
+cd /root/code/github_repos/avtse-data-engine
 mkdir -p /root/code/github_repos/avtse-data-engine/.tmp
 export TMPDIR=/root/code/github_repos/avtse-data-engine/.tmp
 ruff check src tests scripts
 pytest --basetemp=/root/code/github_repos/avtse-data-engine/.pytest_tmp -v
 ```
 
-关键工程优化实测收益：
-- **262 万行官方 `avspeech_train.csv` 分卷锚点加载**：由全表 CSV 解析 `~7.0 s` 降至 C 切片预筛 **`< 0.30 s`**（提速 **23×**）；
-- **`InsightFace buffalo_l` GPU 视觉检测**：剔除冗余 3D-68 点与年龄性别 ONNX 子网，吞吐提升 **~40%**；
-- **21 延迟滑窗音画锁相**：BLAS 矩阵化替代双层循环，提速 **20×**；
-- **`DNSMOS P.835` `< 9.01 s` 片段评分**：单窗精确铺满替代指数倍增拼接，消除最多 **9×** 冗余 ONNX 推理。
+## 11. 已知物理与工程边界限制及 16 个 `v2.1.0` 深度技术问答（FAQ）
 
-## 10. 已知物理与工程限制（Known Limitations）
+### 11.1 已知边界限制
+1. **无首帧锚点且双人音色极近似同框同时开口场景**：若无外部 `(face_x, face_y)` 且整段无 `>= 1.2s` 单人高同步独白帧，Pass-1 白金声纹保守返回 `platinum_enrolled=False`，宁可拒收绝不放行串人脏样本。
+2. **`25 fps` 视觉帧率对亚帧瞬态的物理上限**：`40 ms` 视觉采样无法独立分辨 `< 15 ms` 清塞音爆破脉冲，需由下游分离器配合 `10 ms` STFT 帧移联合建模。
+3. **冷启动全遮挡不予盲锁**：目标锁定后遮挡抗性严格建立在“前段存在可见发声锁定期 `t < t_lock`”前提下；若目标说话人从第 0 帧起全程背对镜头从未露脸，离线提纯会按 `low_face_presence` 正常拒收。
+4. **合成 RIR 几何近似**：`Pyroomacoustics` 鞋盒镜像源主要覆盖室内规则墙面反射，而 `v2.1.0` 原生保留的野生真实房间混响样本正好弥补了复杂真实建筑声场的分布多样性。
 
-1. **同卵双胞胎或极近似音色且无视频锚点场景**：在无 `(face_x, face_y)` 先验的野生多人同框视频中，若两人音色极度相似且同时张嘴，Pass-1 白金声纹自举依赖空间排他 ASD 区分；若整段切片无任何 `>= 1.2 s` 高置信单人独白帧，状态机会保守拒绝（`platinum_enrolled=False`），宁可丢弃绝不放行脏样本。
-2. **`25 fps` 离散时间栅格对极短瞬态的分辨率上限**：视觉流采样间隔为 `40.0 ms`，虽能完整分辨音节与协同发音包络，但无法仅凭视觉分辨 `< 15 ms` 的清塞音爆破瞬态，因此训练目标必须配合音频侧高时间分辨率特征（如 `10 ms / 8 ms` STFT 帧移）联合建模。
-3. **极端侧脸（偏航角 `> 75°`）的 `2d106det` 唇点退化**：当目标人完全背对或接近 `90°` 纯侧脸时，`SCRFD` 仍可能检出人脸框，但内唇点 `60 / 62` 投影重叠导致 MAR 偏小；此时系统自动依赖声纹分支与 `STATE_C_OCCLUDED` / `QUARANTINE` 保护机制避免误判为闭嘴负例。
-4. **`Pyroomacoustics` 镜像源法（ISM）主要建模规则鞋盒房间**：在线合成 RIR 覆盖了丰富的 $RT_{60} \in [0.15, 0.70]\text{ s}$ 镜面反射声场，但不包含复杂曲面散射或室外风噪衍射；建议在训练后期混入真实实录噪声/房间脉冲响应进一步缩减域差。
+### 11.2 16 个 `v2.1.0` 深度技术问答（FAQ）
 
-## 11. 深度高频问答（Exhaustive FAQ）
+**Q1：为什么 `v2.1.0` 彻底取消了 `Brouhaha C50` 与 `DNSMOS BAK/OVRL` 的拒收门槛，还停用了 `TIER_SILVER` 维纳谱掩码净化器？**
+答：实测 `300` 条冷库样本与受控 `RT60 = 0.60 s` 房间混响探针证明，只要真实单人语音带有自然房间反射，`DNSMOS BAK` 就会从 `4.186` 暴跌至 `1.356`（`300` 条批次中 `74/79 = 93.67%` 的纯净单人样本 `BAK < 3.80`）。真实远场/会议评测中的目标语音天然带房间反射；强卡 `C50/DNSMOS` 会误杀九成以上真实声学样本，而用维纳掩码改波形则会剥离自然混响尾音并引入音乐噪声。因此 `v2.1.0` 对准入样本 100% 保留 `20 Hz` 高通后的原始波形（`used_phase_mask_purifier=False`），只拦切镜、静音/窄带/削顶、音画错位/配音、多人串音/强 BGM 四类真缺陷。
 
-**Q1：到底该给 AV-TSE 分离模型喂 `112×112` 全脸，还是喂 `88×88` 嘴唇？如果用全脸，预训练 `AV-HuBERT` 不就废了吗？**
-答：**磁盘存 `112×112` 对齐全脸 RGB，模型前端通过 `DualStreamFaceLipFusionBridge` 在 GPU 上零开销原位拆成“全脸 + `88×88` `AV-HuBERT` 嘴唇”双流同时使用**。直接把全脸缩成 `88×88` 喂给 `AV-HuBERT` 确实会因嘴部分辨率缩小 4 倍而失效；但因为我们的 `112×112` 全脸已经过 5 点相似变换严格对齐，嘴心恒定在 `(56, 87)`，直接切片 `y=[57:112], x=[28:84]` 转灰度插值到 `88×88` 并按 `(x-0.421)/0.165` 归一化，就能 100% 满血激活预训练 `AV-HuBERT` 的唇语语义，同时由并行轻量全脸支路提供下颌运动、点头倾听负例判别与嘴部遮挡置信度门控——鱼和熊掌兼得，且无需存两份视频或重跑人脸关键点。
+**Q2：既然离线保留了带自然混响的原片，在线动态混音时再加合成 RIR 不会造成“双重混响”吗？**
+答：不会。`.npz` 中完整记录了原片的 `brouhaha_c50_db`；`LongFormAVTSEDataset` 内置了 **`natural_reverb_c50_guard_db = 15.0 dB` 防双重混响门**——一旦检测到目标话轮中位 `C50 < 15.0 dB`，自动跳过目标轨迹的合成 RIR 卷积（`target_used_synthetic_rir = False`），仅对 `C50 >= 15.0 dB` 的干声样本施加合成 3D 同室 RIR。
 
-**Q2：为什么 `TIER_GOLD` 金池坚决不用 `VoiceFixer`、`HiFi-GAN` 或 `Sidon` 等神经降噪/声码器先洗一遍音频再当真值？**
-答：因为 AV-TSE 的混合输入 $x_{\text{mix}} = s_{\text{tar}} + s_{\text{int}} + n$ 要求回归真值 $s_{\text{tar}}$ 与输入中的目标直达声保持**严格采样点级瞬时相位一致**。任何生成式声码器都会重写全频带瞬时相位并引入亚毫秒群延迟，导致模型在优化 `SI-SDR` 和复数 STFT 损失时无法通过复数掩码对齐高频相位，最终训出的模型高频齿音被严重抹平发闷（SLT 2026 REAL-TSE 已实验证实）。只有 `TIER_SILVER` 允许用 100% 保留原始相位的实值谱维纳增益做轻度稳态底噪压制，且必须过 `ReDimNet2-Plus >= 0.85` 声纹保真校验。
+**Q3：为什么在 `full_occlusion`（手掌/麦克风/水杯全遮嘴）合成中，必须强制执行 `alpha[:int(0.50*H)] = 0.0` 保护上半脸眼部区域？**
+答：真实手持麦克风或手掌挡嘴时，说话人上半脸双眼与额头（`[0 : 50%H]`）依然清晰可见，整帧亮度并非全黑。如果把整张脸涂黑或让高斯模糊边缘渗入眼部，一是不符合真实物理几何，二是模型容易偷懒用全帧均值亮度检测遮挡。严格钳位 `alpha[:int(0.50*H)] = 0.0` 迫使下游 `lip_rel_head` 真正学习上下半脸纹理可见度对比。
 
-**Q3：为什么 `DNSMOS` 门控主卡 `BAK >= 4.10`，而把 `OVRL` 设在 `>= 3.40` 而不是 `>= 4.0`？**
-答：微软官方 `DNSMOS P.835` 多项式拟合曲线在零背景噪声的专业录音棚真实现场人声上给出的 `OVRL` 普遍位于 `3.45 ~ 3.85`。如果盲目设 `OVRL >= 4.0`，超过 `90%` 的极高信噪比纯净干声会被误杀！真正表征“有无背景噪声/垫乐/串音”的解耦指标是 `BAK`（Background Cleanliness），配合 `Brouhaha SNR >= 25 dB` 与 $C_{50} \ge 18\text{ dB}$ 才是物理完备的准入组合。
+**Q4：磁盘只存 `112×112` 全脸 RGB，下游使用预训练 `AV-HuBERT`（要求 `88×88` 灰度嘴唇）会不会分辨率坍缩？**
+答：不会。`112×112` 全脸已按 `CANONICAL_112_KPS5` 严格对齐，嘴心固定在 `(56.14, 87.28)`。`face_lip_bridge.py` 在 GPU 上直接原位切片 `y=[57:112], x=[28:84]` 双线性重采样至 `88×88` 灰度并按 `(x-0.421)/0.165` 标准化，与官方 `dlib` 唇部裁剪尺度完全一致，同时并行保留全脸运动与遮挡上下文。
 
-**Q4：一条野生切片里如果前 2 秒是画外主持人提问、后 5 秒才是画面目标人纯净回答，会被整条丢弃还是把主持人声音混进干声？**
-答：**既不会误拒整条样本，也绝不会把主持人声音混入真值**。25Hz 三模态状态机会利用声纹否决将前 2 秒标为 `STATE_B_HARD`（收入负样本池），通过 `find_longest_state_span(states, STATE_A_CLEAN)` 精确切出后 5 秒 `100% STATE_A_CLEAN` 区间独立评分并裁剪保存为 `.target.wav`，两全其美。
+**Q5：为什么 `Nemotron-3` 从 `10 ms` 池化到 `25 Hz`（`40 ms`）时要先按说话人槽位取均值，再取第 2 大槽位做中值滤波？**
+答：单人语音在带混响房间内的晚期反射偶发会在单个 `10 ms` 步上向第 2 个说话人槽位产生瞬时散射毛刺。旧版“先取第 2 大再对 4 步取 `max`”会把 `10 ms` 毛刺放大 4 倍造成伪重叠误拒；改为“先按槽位做 `4×10ms` 均值再取第 2 大 + 3 点中值滤波”后，孤立混响毛刺衰减 4 倍，而真实 `>= 120 ms` 双人串音丝毫不减。
 
-**Q5：被拒收（`REJECTED`）但含有黄金闭嘴/动嘴负样本的切片，会不会不小心混进正样本训练池？**
-答：**物理上不可能**。`curator_worker.py` 将此类仅含负样本的资产单独命名为 **`<key>.neg.npz`（`is_clean_target=False`，且不生成 `.target.wav`）**；正样本加载器只配对读取拥有 `.target.wav` 且 `is_clean_target == True` 的资产。
+**Q6：为什么长元音发声在旧版会被误判为背景音乐（BGM），`v2.1.0` 如何根治？**
+答：人声长元音的基频与整数倍泛音在时频图上同样呈现持续水平脊。`v2.1.0` 在 `dsp.py` 中实现了 SWIPE 基频追踪与人声谐波梳状抵消，先挖除主说话人 $k f_0(t)$ 全套泛音脊，再测量残余多音和弦伴奏能量，长元音不再误报。
 
-**Q6：合成 `QS / QQ` 目标静音段时，如果把另一个说话人的闭嘴视频拼进来，会发生什么？你们怎么防止的？**
-答：跨说话人拼脸会导致致命的**身份跳变作弊捷径**——网络只需检测“当前帧人脸身份与有声段不一致”就立刻输出静音，一旦真实推理中目标人自己闭嘴倾听（身份未变）就彻底失效！`LongFormAVTSEDataset` 严格按 `silent_by_speaker[tar_grp]` 索引**同一目标说话人**的静默片段；若该说话人暂无独立 `State B` 片段，则自动从其自身片段中挑选嘴部梯度最小的最闭合帧，施加平滑低频头姿微摆动（`±1.6 px, ±1.3°`）与传感器散粒噪声合成同人微动静默流。
+**Q7：一条野生切片如果前 2 秒是画外记者提问、后 5 秒是画面目标人回答且中间有一次 `0.5 s` 呼吸停顿，会被怎么处理？**
+答：前 2 秒因声纹否决（`S_sv < 0.34`）被标为 `STATE_B_HARD` 收入负例池；后 5 秒内的安静呼吸停顿由 `extract_best_cutfree_clean_segment` 无损桥接合并为完整无切镜纯净段 `[clean_f0:clean_f1]` 单独评分并导出 `.target.wav`。
 
-**Q7：为什么在线混音 RIR 要把直达声峰值前的空气传播延迟截断到 `<= 2.0 ms`（32 采样点）？**
-答：在 `3.2 m` 距离下，声波空气传播延迟约 `9.3 ms`（`150` 采样点）。如果在多轮拼接序列的不同话轮上随机卷积不同距离的未对齐 RIR，同一说话人不同话轮之间会出现跳变的相位延迟，同时偏离 25Hz 视频帧栅格。将预延迟统一约束在 `<= 2.0 ms` 并以 $\|h_{\text{early}}\|_2 = 1$ 归一化，既保留了真实房间声染色与直达混响比（DRR），又维持了毫秒级音画相位锁定。
+**Q8：被拒收（`REJECTED`）切片提取出的静默人脸会不会误混入正样本干声池？**
+答：物理上不可能。被拒切片仅生成 `<safe_name>.neg.npz`（`is_clean_target=False`，不生成 `.target.wav`），正样本加载器严格要求配对 `.target.wav` 且 `is_clean_target == True`。
 
-**Q8：为什么配置和代码里反复强调 `normalize_audio: false`？**
-答：因为长视频推理往往采用分块或流式处理。如果训练或推理时对每个时间窗独立做 RMS / Peak 归一化，当遇到目标人完全不说话的 `QS / QQ` 窗口时，原本已被压到 `-65 dB` 的微弱残差会被归一化强行放大 `60 dB` 变成刺耳爆音；在损失端，标准尺度不变 `SI-SDR` 也会放任输出幅度任意漂移。因此必须全程禁用独立窗口能量归一化，并在有声段采用**尺度敏感 SDR（Scale-Sensitive SDR）**。
+**Q9：合成 `QS / QQ` 目标静音段时，为什么严禁跨说话人随机拼脸或静态复制单帧？**
+答：跨说话人拼脸会让模型学到“换脸=静音”的身份跳变捷径；静态复制单帧（$\Delta V_t \equiv 0$）会让 3D 卷积首层把零帧差当作静音开关。本引擎严格锁定同说话人 `State-B` 对称乒乓回放或最闭嘴单帧低频生理微动合成，确保身份不变且 $\Delta V_t \neq 0$。
 
-**Q9：如果某一个训练 Mini-Batch 恰好采到了 100% 目标不说话的全静音片段（100% Target-Absent），Loss 会 `NaN` 吗？**
-答：**完全不会**。`SilenceAwareAVTSELoss` 对有声与静音分支做了严格掩码解耦：当 `act_samples == 0` 时完全跳过除法与复数 STFT 有声项，仅由带 `-35 dB` 软地板的对数静音能量惩罚与 `25 Hz pVAD BCE` 产生平滑有界梯度（单元测试与 `bfloat16` 混合精度测试均已严格验证）。
+**Q10：为什么 `compute_si_sdr_db` 必须对全零静音输出强制返回 `-30.0 dB`？**
+答：当混合音频信干比为负（例如混合信号相对目标语音的 `SI-SDR` 为 `-2.35 dB`）时，如果模型坍缩为输出全零数组 `zeros`，旧式公式 `10 * log10((0 + eps) / (0 + eps))` 会算出 `0.0 dB`，从而得到 `0.0 - (-2.35) = +2.35 dB` 的荒谬正 `SI-SDRi`！强制全零/极微能量输出返回 `-30.0 dB` 后，全零输出将被严厉扣至 `-27.65 dB` `SI-SDRi`，彻底杜绝静音坍缩模型骗分。
 
-**Q10：静音损失里的 `-35 dB` 软地板（`silent_soft_floor = 10^-3.5`）起什么作用？为什么不追求压到 `-100 dB`？**
-答：如果无软地板直接优化 $10\log_{10}(\|\hat{y}\|^2)$ 到 `-100 dB`，当静音段与有声段边界存在毫秒级标注不确定性时，静音项梯度会压倒有声项，迫使分离器变得极度保守——把目标说话人微弱的句首清辅音、气音和词尾鼻音全部一刀切掉（Gate Collapse）。`-35 dB` 软地板令网络在训练态先把干扰人压低 `35 dB` 以上且绝不伤及弱辅音，推理态再配合施密特双阈值迟滞门（`InferenceSilenceGateAndMemoryAnchor`）将确认静默区间彻底物理钳位到数字零（`-120 dBFS`）。
+**Q11：为什么全局配置死锁 `normalize_audio: false`？**
+答：滑窗独立 RMS/峰值归一化会把 `QS / QQ` 静音窗内 `-65 dBFS` 的微弱残差强行放大 `60 dB` 成刺耳爆音，因此全链路严禁独立窗口归一化。
 
-**Q11：流式推理时，如果目标人说“paper / doctor”这种词中间有 `60~100 ms` 爆破音闭塞静音，迟滞静音门会把词切碎吗？**
-答：不会。`InferenceSilenceGateAndMemoryAnchor` 内置了 `min_hold_frames=4`（`160 ms` 爆破音保持计时器）与 `10 ms` 余弦边缘渐变窗：即使 `pVAD` 在爆破音闭塞的 1~3 帧内短暂跌破关门阈值 `0.25`，门控仍保持平滑开启，只有持续静默超过 `160 ms` 才平滑归零。
+**Q12：100% 目标不说话的全静音 Mini-Batch 在 `bfloat16` 混合精度下会触发 `NaN` 梯度吗？**
+答：不会。`SilenceAwareAVTSELoss` 在 `act_samples == 0` 时完全跳过有声除法与 STFT 分支，且压缩复数 STFT 显式退出 `autocast` 在 `FP32` 下将幅度钳位 `>= 1e-5` 计算。
 
-**Q12：在长会议中目标人沉默倾听了 40 秒，期间旁人一直在讲话，说话人声纹记忆库（Speaker Memory）会被旁人声音慢慢同化漂移吗？**
-答：不会。`update_anchored_speaker_memory` 实施双重冻结锁：**仅当 `pVAD >= 0.78` 且目标人脸未被遮挡（`face_visible=True`）时**才允许以 `momentum=0.92` 慢速更新动态记忆，且始终保留 `50%` 初始高置信锚点权重（$\mathbf{m}_{\text{eff}} = \text{Norm}(0.5\mathbf{m}_{\text{init}} + 0.5\mathbf{m}_t)$），长静默期更新率为 **0**，零漂移。
+**Q13：静音损失中的 `-35 dB` 软地板（`10^-3.5`）起什么作用？**
+答：当静音残差功率已被压低至当前混合输入功率的 `-35 dB` 以下时平滑衰减梯度，防止过度静音惩罚压垮有声弱辅音，推理期再由施密特迟滞门物理归零。
 
-**Q13：处理 AVSpeech 之外没有 `(face_x, face_y)` CSV 标注的数据集（如 `VoxCeleb2`、`CANDOR`、`RoomReader`）时怎么锁定目标说话人？**
-答：`viterbi_decode_target_face_track` 支持无坐标锚点自举：当 `anchor_xy_norm=None` 时，自动在前 `15` 帧中综合检测置信度与面积中心先验锁定主目标人脸建立声纹/人脸参考向量，随后依然通过完整二状态 Viterbi 全局动态规划防串人追踪整段视频；对包含镜头硬切的视频先由 `detect_hard_shot_cuts` 按镜头切分后再独立追踪。
+**Q14：词内爆破音（如 `"paper / doctor"` 中间 `80 ms` 闭塞期）会被推理迟滞静音门切碎吗？**
+答：不会。`InferenceSilenceGateAndMemoryAnchor` 设有 `min_hold_frames=4`（`160 ms`）保持计时器，短于保持期的闭塞凹陷保持平滑导通。
 
-**Q14：对于 `CANDOR` 或 `RoomReader` 这种单文件长达 30~60 分钟的对话录像，直接解码会爆内存吗？**
-答：不会。使用 `--corpus-type longform_dialog`（`LongFormDialogCorpusAdapter`）时，适配器先只读探测容器时长生成重叠滑窗元数据项（默认 `15s` 窗、`12s` 步长），解码时利用 PyAV 关键帧 `container.seek()` 与 `soundfile` 采样区间直读，内存占用恒定在百兆级。
+**Q15：在 `dev_a800_2gpus` 上运行提纯或测试时，工作暂存区与临时目录有什么强制红线？**
+答：**严禁将任何工作产物、流式暂存区（`shm_staging_dir`）、审计报告、`TMPDIR` 或 `pytest --basetemp` 指向系统临时目录或内存盘**。所有路径必须位于仓库目录（如 `.tmp`、`.pytest_tmp`、`outputs/`）或 `/root/group-shared/` 项目持久盘下。
 
-**Q15：在 `dev_a800_2gpus` 上运行大规模提纯与测试时，`TMPDIR` 与 `shm_staging_dir` 应如何配置？**
-答：所有工作暂存区、审计报告与测试临时目录必须置于仓库目录或 `/root/group-shared/` 持久共享盘内（默认 `paths.shm_staging_dir: "/root/group-shared/voiceprint/work/avtse_engine_staging"`，测试使用 `--basetemp=/root/code/github_repos/avtse-data-engine/.pytest_tmp`），严禁将工作目录或产物写入系统临时盘或内存盘。
+**Q16：`--resume` 断点续跑时，如何防止旧版本（如 `v1.0`）留下的脏分片被误跳过？**
+答：`run_adapter_curation` 在续跑检查时同时核对 `<shard>.done.json` 中的 `pipeline_version == "2.1.0"` 与 `parquet_sha256` 实时文件哈希；任何旧版或半截损坏分片均会自动重算覆盖。
 
-**Q16：多卡跑大规模分卷提纯时中途断电或手动停止，重跑会浪费已跑完的 GPU 工时吗？**
-答：不会。加上 `--resume` 参数后，执行器会先校验目标分卷的 `<shard>.done.json` 完整性回执与原子重命名后的 `<shard>.curated.parquet`，已完结分卷毫秒级跳过，未完结的 `.parquet.tmp` 自动清理重算，100% 幂等安全。
+## 12. `docs/01` 至 `docs/06` 六篇深度专题技术白皮书导读索引
 
-## 12. 深度技术文档索引
-
-- [`docs/01_PIPELINE_MISMATCH_AUDIT.md`](docs/01_PIPELINE_MISMATCH_AUDIT.md)：野生多模态数据集与传统 AVSR 预处理管线六大结构冲突深度审计
-- [`docs/02_TRIMODAL_FSM_AND_CLEAN_GATES.md`](docs/02_TRIMODAL_FSM_AND_CLEAN_GATES.md)：25fps/16kHz 零漂移流式解码、三模态状态机与五级干声准入门控规范
-- [`docs/03_DYNAMIC_MIXING_AND_LOSS_MATH.md`](docs/03_DYNAMIC_MIXING_AND_LOSS_MATH.md)：15s~60s 四态动态混音、同室早期反射 RIR 与静音感知损失完整数学推导
-- [`docs/04_MULTI_CORPUS_AND_A800_OPS.md`](docs/04_MULTI_CORPUS_AND_A800_OPS.md)：多数据集适配器扩展矩阵与双 A800 生产分片运维手册
-- [`docs/05_DEEP_RESEARCH_AND_CODE_AUDIT.md`](docs/05_DEEP_RESEARCH_AND_CODE_AUDIT.md)：2022–2026 长时 AV-TSE 数据侧深度调研综述与全代码库 17 项逐文件缺陷审计修复实录
-
-## Author & License
-
-- **Author**: `nanless`
-- **License**: [Apache License 2.0](LICENSE)
+1. **[`docs/01_PIPELINE_MISMATCH_AUDIT.md`](docs/01_PIPELINE_MISMATCH_AUDIT.md)**：野生多模态语料底层污染、传统 AVSR 六大反向改造、声码器相位重写上限推导与 `v1.0` 消声室过拒误区深度审计
+2. **[`docs/02_TRIMODAL_FSM_AND_CLEAN_GATES.md`](docs/02_TRIMODAL_FSM_AND_CLEAN_GATES.md)**：`25fps/16kHz` 零漂移 PTS 解码、镜头硬切分段防抖、混响免疫三模态 25Hz 状态机与 `v2.1.0` 四级真缺陷门控规范
+3. **[`docs/03_DYNAMIC_MIXING_AND_LOSS_MATH.md`](docs/03_DYNAMIC_MIXING_AND_LOSS_MATH.md)**：`15s~60s` 四态动态声学重混、`C50 < 15 dB` 防双重混响 RIR、三路径护眼锁定后遮挡、`SilenceAwareAVTSELoss` 与 `-30 dB` 评测守卫数学规范
+4. **[`docs/04_MULTI_CORPUS_AND_A800_OPS.md`](docs/04_MULTI_CORPUS_AND_A800_OPS.md)**：跨语料四适配器架构、正负物理隔离资产 Schema、48 列 Parquet 与 `.done.json` 溯源契约及双卡 A800 生产运维手册
+5. **[`docs/05_DEEP_RESEARCH_AND_CODE_AUDIT.md`](docs/05_DEEP_RESEARCH_AND_CODE_AUDIT.md)**：2022–2026 长时 AV-TSE 数据侧文献调研综述与全代码库 21 项逐文件缺陷发现及修复全台账
+6. **[`docs/06_V2_ROOT_CAUSE_FIXES_OCCLUSION_AND_RETENTION_AUDIT.md`](docs/06_V2_ROOT_CAUSE_FIXES_OCCLUSION_AND_RETENTION_AUDIT.md)**：`v2.1.0` 五大根因修复数学细节、7 组真实冷库样本受控探针、300 条分片逐级留存审计与 14 文件 58 项回归单测全清单

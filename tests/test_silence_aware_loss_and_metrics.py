@@ -156,3 +156,17 @@ def test_hysteresis_clamp_and_anchored_memory_freezing_and_fer_metrics() -> None
     assert not torch.allclose(
         gate.update_anchored_speaker_memory(m0, interf_emb, frame_pvad_prob=0.95, face_visible=True), m0
     )
+
+
+def test_si_sdr_penalizes_all_zero_mute_estimate() -> None:
+    """All-zero muted output on active target speech must score <= -25 dB SI-SDRi, never 0/0 = 0 dB."""
+    T_f = 50
+    T_s = T_f * 640
+    t = np.arange(T_s, dtype=np.float32) / 16000.0
+    tar = (0.20 * np.sin(2.0 * np.pi * 210.0 * t)).astype(np.float32)
+    interf = (0.30 * np.sin(2.0 * np.pi * 360.0 * t)).astype(np.float32)
+    mix = tar + interf  # SIR < 0 dB (mix SI-SDR ~ -3.5 dB)
+    pvad = np.ones(T_f, dtype=np.float32)
+    zeros = np.zeros_like(tar)
+    res = evaluate_longform_avtse_episode(zeros, tar, mix, pvad)
+    assert res["active_si_sdri_db"] is not None and res["active_si_sdri_db"] < -20.0

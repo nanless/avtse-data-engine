@@ -17,10 +17,17 @@ def compute_si_sdr_db(est: np.ndarray, ref: np.ndarray, eps: float = 1e-8) -> fl
     s_energy = float(np.sum(s**2))
     if s_energy < eps:
         raise ValueError("SI-SDR is mathematically undefined on silent zero-energy target references")
-    alpha = float(np.dot(sh, s)) / (s_energy + eps)
+    sh_energy = float(np.sum(sh**2))
+    if sh_energy <= max(1e-12, 1e-10 * s_energy):
+        return -30.0
+    alpha = float(np.dot(sh, s)) / s_energy
     s_tar = alpha * s
     e_noise = sh - s_tar
-    return float(10.0 * math.log10((float(np.sum(s_tar**2)) + eps) / (float(np.sum(e_noise**2)) + eps)))
+    num = float(np.sum(s_tar**2))
+    den = float(np.sum(e_noise**2))
+    if num <= 1e-12 * sh_energy:
+        return -30.0
+    return float(max(-30.0, 10.0 * math.log10(num / max(den, 1e-12 * num))))
 
 
 def compute_scale_sensitive_sdr_db(est: np.ndarray, ref: np.ndarray, eps: float = 1e-8) -> float:
