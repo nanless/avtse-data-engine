@@ -22,6 +22,9 @@ import soundfile as sf
 from avtse_curator.dataset.rir_acoustics import (
     RoomRIRBundle,
     _align_and_split_target_rir,
+    _extract_diffuse_late_rir,
+    _trim_and_unit_norm_rir,
+    compute_rir_drr_db,
     sample_shared_room_rirs,
 )
 
@@ -212,34 +215,54 @@ class RealMeasuredRIRBank:
             )
         rid = cand_rooms[int(rng.integers(0, len(cand_rooms)))]
         files = self.rooms[rid]
-        need = 1 + max(0, int(n_interferers))
+        n_int = max(0, int(n_interferers))
+        # Draw target + n_interferers + 2 extra room positions (for shared burst & BGM speaker RIRs!)
+        need = 1 + n_int + 2
         if len(files) >= need:
             idxs = rng.choice(len(files), size=need, replace=False)
         else:
             idxs = rng.choice(len(files), size=need, replace=True)
         chosen = [files[int(i)] for i in idxs]
         try:
-            raw_tar = _load_rir_mono(chosen[0], target_sr=self.sr)
-            if raw_tar.size < 16 or float(np.max(np.abs(raw_tar))) < 1e-8:
-                raise ValueError("Empty/silent measured RIR")
+            loaded: list[tuple[float, np.ndarray]] = []
+            for p in chosen:
+                ri = _load_rir_mono(p, target_sr=self.sr)
+                if ri.size >= 16 and float(np.max(np.abs(ri))) >= 1e-8:
+                    loaded.append((compute_rir_drr_db(ri, sr=self.sr), ri))
+            if not loaded:
+                raise ValueError("Empty/silent measured RIRs")
+            while len(loaded) < need:
+                loaded.append(loaded[0])
+            # Sort by DRR descending: HIGHEST DRR (closest to mic) -> near-field target;
+            # medium DRR -> interfering speakers; LOWEST DRR (farthest) -> burst & BGM speaker!
+            loaded.sort(key=lambda t: t[0], reverse=True)
+
+            raw_tar = loaded[0][1]
             early_samps = round(float(early_reflection_ms) * 1e-3 * self.sr)
             max_lead = max(1, int(round(0.002 * self.sr)))
             h_tar, h_early = _align_and_split_target_rir(
                 raw_tar, early_samps=early_samps, max_direct_lead_samps=max_lead
             )
             rt60 = estimate_rt60_schroeder(h_tar, sr=self.sr)
-            interfs: list[np.ndarray] = []
-            for p in chosen[1:]:
-                ri = _load_rir_mono(p, target_sr=self.sr)
-                if ri.size < 16 or float(np.max(np.abs(ri))) < 1e-8:
-                    ri = h_tar.copy()
-                nrm = max(float(np.linalg.norm(ri)), 1e-8)
-                interfs.append((ri / nrm).astype(np.float32))
+            tar_drr = compute_rir_drr_db(h_tar, sr=self.sr)
+
+            # Trim excess pre-direct propagation dead-time on interferer, burst & BGM RIRs too!
+            interfs = [_trim_and_unit_norm_rir(item[1], max_direct_lead_samps=48) for item in loaded[1 : 1 + n_int]]
+            interf_drrs = [compute_rir_drr_db(r, sr=self.sr) for r in interfs]
+            extra_rirs = [_trim_and_unit_norm_rir(item[1], max_direct_lead_samps=48) for item in loaded[1 + n_int :]]
+            burst_rirs = extra_rirs[:2] if extra_rirs else [_trim_and_unit_norm_rir(h_tar, max_direct_lead_samps=48)]
+            bgm_rir = extra_rirs[-1] if extra_rirs else burst_rirs[0]
+            diff_rir = _extract_diffuse_late_rir(h_tar, sr=self.sr)
             return RoomRIRBundle(
                 rt60_s=rt60,
                 target_rir_full=h_tar,
                 target_rir_early=h_early,
                 interferer_rirs=interfs,
+                burst_rirs=burst_rirs,
+                bgm_speaker_rir=bgm_rir,
+                diffuse_late_rir=diff_rir,
+                target_drr_db=tar_drr,
+                interferer_drrs_db=interf_drrs,
             )
         except Exception:
             return sample_shared_room_rirs(
@@ -276,8 +299,10 @@ class HybridRIRBank:
         rt60_range_s: tuple[float, float] = (0.15, 0.70),
         early_reflection_ms: float = 50.0,
         allow_dry: bool = True,
+        target_dist_range_m: tuple[float, float] = (0.45, 1.35),
+        interf_dist_range_m: tuple[float, float] = (1.5, 4.5),
     ) -> RoomRIRBundle | None:
-        """Return a `RoomRIRBundle` (real or simulated), or `None` for the 10% near-field dry branch."""
+        """Return a `RoomRIRBundle` (real or simulated), or `None` for the near-field dry branch."""
         u = float(rng.random())
         has_real = self.real_bank is not None and len(self.real_bank) > 0
         eff_real_p = self.real_prob
@@ -300,5 +325,7 @@ class HybridRIRBank:
                 rt60_range_s=rt60_range_s,
                 early_reflection_ms=early_reflection_ms,
                 sr=self.sr,
+                target_dist_range_m=target_dist_range_m,
+                interf_dist_range_m=interf_dist_range_m,
             )
         return None

@@ -1,5 +1,13 @@
 """Long-form (`15s–60s`) 4-state (`SS/SQ/QS/QQ`) dynamic mixing, RIR acoustics & visual perturbations."""
 
+from avtse_curator.dataset.acoustic_scenes import (
+    ACOUSTIC_SCENES,
+    AcousticSceneProfile,
+    apply_air_absorption_shelf,
+    apply_room_speaker_bandpass,
+    generate_ou_gain_envelope,
+    sample_acoustic_scene,
+)
 from avtse_curator.dataset.longform_mixer import (
     REGIME_QQ,
     REGIME_QS,
@@ -11,9 +19,13 @@ from avtse_curator.dataset.longform_mixer import (
     load_curated_asset_bundle,
     load_curated_asset_pool,
 )
-from avtse_curator.dataset.noise_bank import ThreeLayerNoiseBank
+from avtse_curator.dataset.noise_bank import (
+    ThreeLayerNoiseBank,
+    discover_default_natural_noise_dirs,
+)
 from avtse_curator.dataset.rir_acoustics import (
     RoomRIRBundle,
+    compute_rir_drr_db,
     convolve_rir_same_length,
     estimate_rt60_from_c50_db,
     sample_shared_room_rirs,
@@ -41,6 +53,8 @@ from avtse_curator.dataset.visual_degradation import (
 )
 
 __all__ = [
+    "ACOUSTIC_SCENES",
+    "AcousticSceneProfile",
     "AlphaMattingOccluderBank",
     "CleanSpeechClipItem",
     "HybridRIRBank",
@@ -58,19 +72,25 @@ __all__ = [
     "RealMeasuredRIRBank",
     "RoomRIRBundle",
     "ThreeLayerNoiseBank",
+    "apply_air_absorption_shelf",
     "apply_compound_video_degradation",
     "apply_global_av_micro_jitter",
     "apply_natural_lip_occlusion_or_dropout",
     "apply_piecewise_freeze_and_catchup",
     "apply_piecewise_freeze_with_mask",
     "apply_post_lock_occlusion_event",
+    "apply_room_speaker_bandpass",
     "collate_avtse_batch",
     "compute_occlusion_elapsed_sec_25hz",
+    "compute_rir_drr_db",
     "convolve_rir_same_length",
+    "discover_default_natural_noise_dirs",
     "estimate_rt60_from_c50_db",
+    "generate_ou_gain_envelope",
     "load_curated_asset_bundle",
     "load_curated_asset_pool",
     "palindrome_loop_frames",
+    "sample_acoustic_scene",
     "sample_shared_room_rirs",
     "shift_1d_edge",
 ]
