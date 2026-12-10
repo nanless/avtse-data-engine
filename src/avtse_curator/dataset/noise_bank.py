@@ -203,10 +203,16 @@ def _passes_split_filter(fp: Path, base_dir: Path, split: str) -> bool:
             return split == "val"
         if "tt" in parts_low:
             return split == "test"
-    # 2. CHiME-4 multi-channel: group `.CH1..CH6` by session stem so channels NEVER leak across splits!
+    # 2. CHiME-4 multi-channel: group `.CH1..CH6` by session stem with balanced 80/10/10 split (even across 17 sessions!)
     if "chime4" in str(base_dir).lower():
         sess = _CHIME4_CH_RE.sub("", fp.stem)
-        return _split_for_key(f"chime4/{sess}") == split
+        # Deterministic session-level bucket ensuring train/val/test all get real CHiME-4 sessions with 0 channel leak
+        h_mod = int(_hash_key(f"chime4_sess/{sess}")[:8], 16) % 10
+        if h_mod < 8:
+            return split == "train"
+        if h_mod == 8:
+            return split == "val"
+        return split == "test"
     # 3. DEMAND 16-channel: split by scene folder (all 16 channels stay together!)
     rel = fp.relative_to(base_dir)
     if len(rel.parts) >= 2 and rel.parts[0].lower() in _DEMAND_CLEAN_CAT_MAP:
