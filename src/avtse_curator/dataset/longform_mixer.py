@@ -1175,12 +1175,19 @@ class LongFormAVTSEDataset(Dataset):
             per_track_runs = self._plan_natural_conversational_interferer_runs(
                 tar_act, r_ss=r_ss, r_sq=r_sq, r_qs=r_qs, r_qq=r_qq, n_interf=n_interf, rng=rng
             )
-            # Prioritize HIGH-QUALITY (TIER_GOLD / SNR>=15dB) & multi-utterance speakers for interferers!
-            # Eliminates low-DNSMOS TIER_SILVER noisy snippets looping 5-7x in the background!
-            hq_other = [g for g in other_groups if any(_is_hq_clip(ci) for ci in self.by_speaker[g])]
+            # Prioritize HIGH-QUALITY (TIER_GOLD first, else SNR>=18dB) & multi-utterance speakers for interferers!
+            # Eliminates low-DNSMOS TIER_SILVER noisy snippets and single-clip looping in the background!
+            gold_other = [
+                g for g in other_groups
+                if any(self.clean_pool[ci].clean_tier == "TIER_GOLD" for ci in self.by_speaker[g])
+            ]
+            hq_other = gold_other if len(gold_other) >= n_interf else [
+                g for g in other_groups if any(_is_hq_clip(ci) for ci in self.by_speaker[g])
+            ]
             cand_i_groups = hq_other if len(hq_other) >= n_interf else other_groups
+            # Weight linearly by unique speech duration so rich multi-sentence speakers dominate interferers too!
             iw = np.array(
-                [math.sqrt(max(1.0, float(sum(self.clean_pool[ci].face_rgb.shape[0] for ci in self.by_speaker[g])))) for g in cand_i_groups],
+                [max(25.0, float(sum(self.clean_pool[ci].face_rgb.shape[0] for ci in self.by_speaker[g]))) for g in cand_i_groups],
                 dtype=np.float64,
             )
             iw /= float(np.sum(iw))
