@@ -163,3 +163,93 @@ def apply_natural_lip_occlusion_or_dropout(
         out[st:ed, y0:y1, x0:x1] = np.asarray(color, dtype=np.uint8)
 
     return out, occ_mask
+
+OCCLUSION_SOURCE_NONE = 0
+OCCLUSION_SOURCE_REAL = 1
+OCCLUSION_SOURCE_SYNTHETIC = 2
+OCCLUSION_SOURCE_DROPOUT = 3
+
+
+def apply_post_lock_occlusion_event(
+    video_frames: np.ndarray,
+    rng: np.random.Generator,
+    *,
+    start_frame: int,
+    end_frame: int,
+    occlusion_type: int,
+    occlusion_source: int = OCCLUSION_SOURCE_SYNTHETIC,
+) -> tuple[np.ndarray, float]:
+    """Render realistic post-lock `half_occlusion (1)`, `full_occlusion (2)`, or `turn_away (3)` on `[st:ed]`."""
+    T, H, W, _ = video_frames.shape
+    st, ed = max(0, int(start_frame)), min(T, int(end_frame))
+    out = video_frames.copy()
+    if ed <= st or T == 0:
+        return out, 0.0
+    if occlusion_source == OCCLUSION_SOURCE_DROPOUT:
+        if int(occlusion_type) == 3 or rng.random() < 0.50:
+            out[st:ed] = 0
+        else:
+            ref_idx = max(0, st - 1)
+            out[st:ed] = out[ref_idx : ref_idx + 1]
+        return out, 1.0
+
+    if int(occlusion_type) == 3:  # turn_away: progressive yaw foreshortening + lateral exit
+        ramp = max(4, min(10, (ed - st) // 2))
+        sign = 1.0 if rng.random() < 0.5 else -1.0
+        bg_col = np.mean(out[max(0, st - 1), : max(2, H // 6), :], axis=(0, 1)).astype(np.float32)
+        for idx, t in enumerate(range(st, ed)):
+            al = min(1.0, float(idx + 1) / float(ramp))
+            sx = max(0.08, float(np.cos(al * 1.36)))
+            M = np.array([[sx, 0.0, (1.0 - sx) * W * 0.5 + sign * 38.0 * al], [0.0, 1.0, 2.0 * al]], dtype=np.float32)
+            wp = cv2.warpAffine(out[t], M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
+            fade = max(0.0, 1.0 - al * al)
+            out[t] = np.clip(fade * wp.astype(np.float32) + (1.0 - fade) * (0.35 * bg_col), 0, 255).astype(np.uint8)
+        return out, 1.0
+    # Sample realistic occluder texture: skin-hand, charcoal mic, ceramic cup, or pleated mask
+    ref_f = out[max(0, st - 1)]
+    cheek = ref_f[int(0.30 * H) : int(0.46 * H), int(0.20 * W) : int(0.40 * W)].astype(np.float32)
+    style = int(rng.integers(0, 4))
+    if style == 0 and cheek.size > 0:
+        base_c = np.clip(np.mean(cheek, axis=(0, 1)) * float(rng.uniform(0.70, 0.83)), 25, 235)
+    elif style == 1:
+        base_c = np.array([34.0, 36.0, 40.0], dtype=np.float32)
+    elif style == 2:
+        base_c = rng.uniform(60.0, 210.0, size=3).astype(np.float32)
+    else:
+        base_c = np.array([155.0, 192.0, 224.0], dtype=np.float32)
+
+    mask = np.zeros((H, W), dtype=np.float32)
+    if int(occlusion_type) == 2:  # full_occlusion: lower face [0.50H:H, 0.16W:0.84W], eyes [0:0.50H] intact!
+        mask[int(0.50 * H) : H, int(0.16 * W) : int(0.84 * W)] = 1.0
+        sev = float(rng.uniform(0.90, 0.99))
+    else:  # half_occlusion: 1 of 4 half-mouth planes
+        sub = int(rng.integers(0, 3))
+        if sub == 0:
+            mask[int(0.54 * H) : int(0.95 * H), int(0.18 * W) : int(0.52 * W)] = 1.0
+        elif sub == 1:
+            mask[int(0.54 * H) : int(0.95 * H), int(0.48 * W) : int(0.82 * W)] = 1.0
+        else:
+            mask[int(0.73 * H) : H, int(0.20 * W) : int(0.80 * W)] = 1.0
+        sev = float(rng.uniform(0.44, 0.58))
+    alpha = cv2.GaussianBlur(mask, (5, 5), 1.6)[..., None]
+    yy = np.linspace(0.88, 1.08, H, dtype=np.float32)[:, None, None]
+    tex = np.clip(base_c[None, None, :] * yy, 0, 255)
+    for idx, t in enumerate(range(st, ed)):
+        dx = int(round(1.5 * np.sin(0.25 * idx)))
+        al_t = np.roll(alpha, dx, axis=1)
+        out[t] = np.clip((1.0 - al_t) * out[t].astype(np.float32) + al_t * tex, 0, 255).astype(np.uint8)
+    return out, round(sev, 3)
+
+
+def compute_occlusion_elapsed_sec_25hz(occ_type_25hz: np.ndarray) -> np.ndarray:
+    """Compute elapsed seconds since onset of each contiguous occlusion run (`>0` -> `0.04, 0.08, ...`)."""
+    arr = np.asarray(occ_type_25hz, dtype=np.int32).reshape(-1)
+    el = np.zeros(arr.size, dtype=np.float32)
+    run = 0
+    for t in range(arr.size):
+        if arr[t] > 0:
+            run += 1
+            el[t] = round(run / 25.0, 3)
+        else:
+            run = 0
+    return el

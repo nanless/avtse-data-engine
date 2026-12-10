@@ -84,18 +84,18 @@ def test_config_validation_accepts_default_and_rejects_broken_invariants() -> No
     with pytest.raises(ValueError, match="samples_per_video_frame"):
         bad2.validate()
 
-    # 3. Gold BAK < Silver BAK monotonicity violation
+    # 3. Gold bandwidth < Stage-1 bandwidth monotonicity violation
     bad3 = CuratorConfig(
         raw={
             **cfg.raw,
             "quality_gates": {
                 **cfg.raw["quality_gates"],
-                "tier_gold": {**cfg.raw["quality_gates"]["tier_gold"], "min_dnsmos_bak": 3.5},
-                "tier_silver": {**cfg.raw["quality_gates"]["tier_silver"], "min_dnsmos_bak": 3.9},
+                "tier_gold": {**cfg.raw["quality_gates"]["tier_gold"], "min_eff_bandwidth_hz": 5000.0},
+                "stage1_signal": {**cfg.raw["quality_gates"]["stage1_signal"], "min_eff_bandwidth_hz": 6400.0},
             },
         }
     )
-    with pytest.raises(ValueError, match="min_dnsmos_bak"):
+    with pytest.raises(ValueError, match="min_eff_bandwidth_hz"):
         bad3.validate()
 
     # 4. Non-unit 4-state ratio sum

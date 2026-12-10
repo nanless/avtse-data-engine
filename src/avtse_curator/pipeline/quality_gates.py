@@ -1,35 +1,53 @@
-"""Five-Stage Acoustic Quality & Single-Speaker Dry Vocal Admission Funnel.
+"""Natural-Reverb-Preserving 5-Stage True-Defect Quality Gates & Non-Destructive Tiering.
 
-Classifies extracted `STATE_A_CLEAN` spans into:
-  - `TIER_GOLD`   : 100% raw read-only waveform (zero neural denoiser phase artifacts!), passing
-                    strict bandwidth (`>=7.2kHz`), BGM (`<=-22dB`), zero overlap, sliding SV (`>=0.82`),
-                    Brouhaha (`SNR>=25dB`, `C50>=18dB`), and DNSMOS P.835 (`BAK>=4.10`, `SIG>=3.50`,
-                    `OVRL>=3.40` — avoiding the `OVRL>=4.0` studio-ceiling false-rejection trap!).
-  - `TIER_SILVER` : Mild-noise / mild-BGM spans (`-22dB < ENR <= -12dB`, `SNR>=18dB`, `C50>=12dB`,
-                    `BAK>=3.80`) purified via phase-preserving complex spectral masking and verified
-                    with `ReDimNet2-Plus(raw, purified) >= 0.85`.
-  - `REJECTED`    : Fails one or more physical/perceptual gates (explicit rejection reasons logged).
+Domain Specification:
+  - Natural room reverberation and room reflections are 100% acceptable and closer to real evaluation
+    conditions. NEVER reject on `brouhaha_c50_db` or reverb-penalized `DNSMOS` (`SIG/BAK/OVRL`), and
+    NEVER mutate waveforms via Wiener/spectral purifiers (`used_phase_mask_purifier` is always False).
+  - Quality gates strictly target genuine defects:
+    1. Editing / scene-cut / missing-or-wrong target face (`cut_error`, `low_face_presence`);
+    2. Silence / insufficient active speech / clipping / <8kHz narrowband (`silent_or_short_speech`, `audio_clipping`, `narrowband_audio`);
+    3. A/V desynchronization / static-lip voiceover / dubbing (`av_desync`, `static_lip_voiceover`);
+    4. Boundary bleed / multi-speaker crosstalk / speaker switch (`boundary_error`, `crosstalk_overlap`, `speaker_switch`, `severe_background_interference`).
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
-from typing import Any, Mapping
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
+from typing import Any
 
 import numpy as np
 
 from avtse_curator.audio.dsp import (
     apply_20hz_highpass,
+    compute_active_rms_dbfs,
     compute_clipping_ratio,
     estimate_bgm_accompaniment_enr_db,
     estimate_effective_bandwidth_hz,
 )
-from avtse_curator.audio.mask_purifier import purify_phase_preserving_wiener
 from avtse_curator.audio.onnx_models import DNSMOSScores
 
 
 @dataclass
+class VisualSpanGateMetrics:
+    face_presence_ratio: float = 1.0
+    anchor_matched: bool = True
+    anchor_norm_dist: float = 0.0
+    span_has_cut: bool = False
+    segment_reject_code: str | None = None
+    av_desync_detected: bool = False
+    static_lip_voiceover: bool = False
+    global_av_lag_frames: int = 0
+    av_sync_mean: float = 0.72
+    asd_target_mean: float = 0.75
+    competitor_asd_mean: float = 0.0
+    boundary_overlap_max: float = 0.0
+    occluded_speech_frames: int = 0
+
+
+@dataclass
 class CleanTargetAdmissionDecision:
-    tier: str                      # "TIER_GOLD" | "TIER_SILVER" | "REJECTED"
+    tier: str
     used_phase_mask_purifier: bool
     reject_reasons: list[str]
     eff_bandwidth_hz: float
@@ -44,149 +62,167 @@ class CleanTargetAdmissionDecision:
     dnsmos_bak: float
     dnsmos_ovrl: float
     dnsmos_p808: float
+    active_speech_sec: float = 0.0
+    active_rms_dbfs: float = -120.0
+    global_av_lag_frames: int = 0
+    failed_stage: str | None = None
+    reject_diagnostics: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
-def evaluate_five_stage_clean_gates(
-    raw_audio_16k: np.ndarray,
-    *,
-    speech_mask_25hz: np.ndarray,
-    overlap_ratio: float,
-    min_sliding_sv_cos: float,
-    brouhaha_snr_db: float | None,
-    brouhaha_c50_db: float | None,
-    dnsmos: DNSMOSScores,
-    gates_cfg: Mapping[str, Any],
-    sv_embedder: Any | None = None,
-) -> tuple[CleanTargetAdmissionDecision, np.ndarray]:
-    """Run 5-stage admission funnel on an active target speech span; returns `(decision, clean_audio)`."""
-    hpf_hz = float(gates_cfg.get("hpf_cutoff_hz", 20.0))
-    wav_hpf = apply_20hz_highpass(raw_audio_16k, cutoff_hz=hpf_hz, sr=16000)
+def compute_visual_span_gate_metrics(
+    *, tracked: Any | None = None, asd_sync: Any | None = None, p_ovl_25hz: np.ndarray | None = None,
+    start_frame: int = 0, end_frame: int | None = None, anchor_provided: bool = False,
+    seg_result: Any | None = None,
+) -> VisualSpanGateMetrics:
+    m = VisualSpanGateMetrics()
+    if seg_result is not None:
+        m.occluded_speech_frames = int(getattr(seg_result, "occluded_speech_frames", 0))
+        if not bool(getattr(seg_result, "is_valid", True)):
+            m.segment_reject_code = getattr(seg_result, "reject_code", None)
+    if tracked is not None:
+        T = int(tracked.num_frames)
+        f0 = max(0, int(start_frame))
+        f1 = T if end_frame is None else min(T, max(f0, int(end_frame)))
+        pres = np.asarray(tracked.target_present[f0:f1], dtype=bool)
+        denom = max(1, pres.size - m.occluded_speech_frames)
+        m.face_presence_ratio = min(1.0, float(np.sum(pres)) / float(denom)) if pres.size > 0 else 0.0
+        if anchor_provided:
+            m.anchor_norm_dist = float(getattr(tracked, "anchor_norm_dist", 0.0))
+            m.anchor_matched = int(getattr(tracked, "anchor_matched_frame", 0)) >= 0
+        cuts = getattr(tracked, "cut_before_frame", None)
+        if cuts is not None and f1 > f0 + 1:
+            m.span_has_cut = bool(np.any(cuts[f0 + 1 : f1]))
+    if asd_sync is not None:
+        m.av_desync_detected = bool(getattr(asd_sync, "av_desync_detected", False))
+        m.static_lip_voiceover = bool(getattr(asd_sync, "static_lip_voiceover", False))
+        m.global_av_lag_frames = int(getattr(asd_sync, "global_av_lag_frames", 0))
+        ta = len(asd_sync.p_sync)
+        f0 = max(0, int(start_frame))
+        f1 = ta if end_frame is None else min(ta, max(f0, int(end_frame)))
+        if f1 > f0:
+            vm = np.asarray(tracked.target_present[f0:f1], dtype=bool) if tracked is not None else np.ones(f1 - f0, dtype=bool)
+            ps = asd_sync.p_sync[f0:f1][vm] if np.any(vm) else asd_sync.p_sync[f0:f1]
+            pa = asd_sync.p_asd_target[f0:f1][vm] if np.any(vm) else asd_sync.p_asd_target[f0:f1]
+            m.av_sync_mean = round(float(np.mean(ps)), 4)
+            m.asd_target_mean = round(float(np.mean(pa)), 4)
+            m.competitor_asd_mean = round(float(np.mean(asd_sync.p_asd_max_other[f0:f1])), 4)
+    if p_ovl_25hz is not None:
+        to = len(p_ovl_25hz)
+        f0, f1 = max(0, int(start_frame)), (to if end_frame is None else min(to, max(0, int(end_frame))))
+        so = np.asarray(p_ovl_25hz[f0:f1], dtype=np.float32)
+        if so.size > 0:
+            bk = min(3, max(1, so.size // 4))
+            m.boundary_overlap_max = round(float(np.max(np.concatenate([so[:bk], so[-bk:]]))), 4)
+    return m
 
+
+def evaluate_five_stage_clean_gates(
+    raw_audio_16k: np.ndarray, *, speech_mask_25hz: np.ndarray, overlap_ratio: float,
+    min_sliding_sv_cos: float, brouhaha_snr_db: float | None = None, brouhaha_c50_db: float | None = None,
+    dnsmos: DNSMOSScores | None = None, gates_cfg: Mapping[str, Any] | None = None,
+    sv_embedder: Any | None = None, visual_metrics: VisualSpanGateMetrics | None = None,
+    raw_vad_mask_25hz: np.ndarray | None = None,
+) -> tuple[CleanTargetAdmissionDecision, np.ndarray]:
+    _ = sv_embedder
+    cfg = dict(gates_cfg or {})
+    dns = dnsmos if dnsmos is not None else DNSMOSScores(0.0, 0.0, 0.0, 0.0)
+    vm = visual_metrics if visual_metrics is not None else VisualSpanGateMetrics()
+    wav_hpf = apply_20hz_highpass(raw_audio_16k, cutoff_hz=float(cfg.get("hpf_cutoff_hz", 20.0)), sr=16000)
+
+    sp_m = np.asarray(speech_mask_25hz, dtype=bool).reshape(-1)
+    act_sec = round(int(np.sum(sp_m)) / 25.0, 3) if sp_m.size > 0 else round(len(wav_hpf) / 16000.0, 3)
+    vad_m = np.asarray(raw_vad_mask_25hz, dtype=bool).reshape(-1) if raw_vad_mask_25hz is not None else sp_m
+    raw_sec = round(int(np.sum(vad_m)) / 25.0, 3) if vad_m.size > 0 else act_sec
+    act_rms = compute_active_rms_dbfs(wav_hpf, speech_mask_25hz=(sp_m if np.any(sp_m) else vad_m), sr=16000)
     eff_bw = estimate_effective_bandwidth_hz(wav_hpf, sr=16000)
     clip_r = round(compute_clipping_ratio(wav_hpf), 6)
-    bgm_enr = estimate_bgm_accompaniment_enr_db(wav_hpf, speech_mask_25hz=speech_mask_25hz, sr=16000)
+    bgm_enr = estimate_bgm_accompaniment_enr_db(wav_hpf, speech_mask_25hz=sp_m, sr=16000)
+    s1 = cfg.get("stage1_signal", {})
+    s2 = cfg.get("stage2_visual", {})
+    s3 = cfg.get("stage3_av_sync", {})
+    s4 = cfg.get("stage4_purity", {})
+    gc = cfg.get("tier_gold", {})
 
-    gold_c = gates_cfg.get("tier_gold", {})
-    silv_c = gates_cfg.get("tier_silver", {})
+    reasons: list[str] = []
+    diag: dict[str, str] = {}
+    f_stage: str | None = None
 
-    # Check Tier-Gold (100% raw read-only HPF waveform, zero enhancer artifacts)
-    gold_fails: list[str] = []
-    if eff_bw < float(gold_c.get("min_eff_bandwidth_hz", 7200.0)):
-        gold_fails.append(f"bw<{gold_c.get('min_eff_bandwidth_hz', 7200.0)}({eff_bw})")
-    if clip_r > float(gold_c.get("max_clipping_ratio", 0.0005)):
-        gold_fails.append(f"clip>{gold_c.get('max_clipping_ratio', 0.0005)}({clip_r})")
-    if bgm_enr > float(gold_c.get("max_bgm_enr_db", -22.0)):
-        gold_fails.append(f"bgm_enr>{gold_c.get('max_bgm_enr_db', -22.0)}({bgm_enr})")
-    if overlap_ratio > float(gold_c.get("max_overlap_ratio", 0.0)):
-        gold_fails.append(f"ovl>{gold_c.get('max_overlap_ratio', 0.0)}({overlap_ratio:.3f})")
-    if min_sliding_sv_cos < float(gold_c.get("min_sliding_sv_cos", 0.82)):
-        gold_fails.append(f"sv<{gold_c.get('min_sliding_sv_cos', 0.82)}({min_sliding_sv_cos:.3f})")
-    if brouhaha_snr_db is None or brouhaha_snr_db < float(gold_c.get("min_brouhaha_snr_db", 25.0)):
-        gold_fails.append(f"snr<{gold_c.get('min_brouhaha_snr_db', 25.0)}({brouhaha_snr_db})")
-    if brouhaha_c50_db is None or brouhaha_c50_db < float(gold_c.get("min_brouhaha_c50_db", 18.0)):
-        gold_fails.append(f"c50<{gold_c.get('min_brouhaha_c50_db', 18.0)}({brouhaha_c50_db})")
-    if dnsmos.bak < float(gold_c.get("min_dnsmos_bak", 4.10)):
-        gold_fails.append(f"bak<{gold_c.get('min_dnsmos_bak', 4.10)}({dnsmos.bak})")
-    if dnsmos.sig < float(gold_c.get("min_dnsmos_sig", 3.50)):
-        gold_fails.append(f"sig<{gold_c.get('min_dnsmos_sig', 3.50)}({dnsmos.sig})")
-    if dnsmos.ovrl < float(gold_c.get("min_dnsmos_ovrl", 3.40)):
-        gold_fails.append(f"ovrl<{gold_c.get('min_dnsmos_ovrl', 3.40)}({dnsmos.ovrl})")
+    def _fail(stg: str, tag: str, detail: str) -> None:
+        nonlocal f_stage
+        if f_stage is None:
+            f_stage = stg
+        if tag not in reasons:
+            reasons.append(tag)
+        diag[tag] = detail
 
-    if not gold_fails:
-        return (
-            CleanTargetAdmissionDecision(
-                tier="TIER_GOLD",
-                used_phase_mask_purifier=False,
-                reject_reasons=[],
-                eff_bandwidth_hz=eff_bw,
-                clipping_ratio=clip_r,
-                bgm_enr_db=bgm_enr,
-                overlap_ratio=round(overlap_ratio, 4),
-                min_sliding_sv_cos=round(min_sliding_sv_cos, 4),
-                purified_raw_sv_cos=1.0,
-                brouhaha_snr_db=brouhaha_snr_db,
-                brouhaha_c50_db=brouhaha_c50_db,
-                dnsmos_sig=dnsmos.sig,
-                dnsmos_bak=dnsmos.bak,
-                dnsmos_ovrl=dnsmos.ovrl,
-                dnsmos_p808=dnsmos.p808,
-            ),
-            wav_hpf,
+    if vm.segment_reject_code == "cut_error" or vm.span_has_cut:
+        _fail("stage2_visual", "cut_error", f"span_cut={vm.span_has_cut}")
+    elif vm.segment_reject_code == "boundary_error":
+        _fail("stage4_purity", "boundary_error", "untrimmed_bleed")
+    min_sp_s = float(s1.get("min_active_speech_sec", 1.20))
+    if raw_sec < min_sp_s or act_rms < float(s1.get("min_active_rms_dbfs", -48.0)):
+        _fail("stage1_signal", "silent_or_short_speech", f"raw_sec={raw_sec},rms={act_rms}")
+    if clip_r > float(s1.get("max_clipping_ratio", 0.0020)):
+        _fail("stage1_signal", "audio_clipping", f"clip={clip_r}")
+    if act_rms >= -48.0 and eff_bw < float(s1.get("min_eff_bandwidth_hz", 6400.0)):
+        _fail("stage1_signal", "narrowband_audio", f"bw={eff_bw}")
+
+    if vm.face_presence_ratio < float(s2.get("min_face_presence_ratio", 0.85)) or not vm.anchor_matched or vm.anchor_norm_dist > float(s2.get("anchor_max_norm_dist", 0.28)):
+        _fail("stage2_visual", "low_face_presence", f"face={vm.face_presence_ratio:.3f},dist={vm.anchor_norm_dist:.3f}")
+
+    if vm.static_lip_voiceover:
+        _fail("stage3_av_sync", "static_lip_voiceover", "static_or_broll_lips")
+    if vm.av_desync_detected or vm.av_sync_mean < float(s3.get("min_av_sync_mean", 0.42)) or vm.asd_target_mean < float(s3.get("min_asd_target_mean", 0.42)):
+        _fail("stage3_av_sync", "av_desync", f"lag={vm.global_av_lag_frames},sync={vm.av_sync_mean:.3f}")
+    if overlap_ratio > float(s4.get("max_overlap_ratio", 0.05)) or vm.boundary_overlap_max > float(s4.get("max_boundary_overlap", 0.38)) or vm.competitor_asd_mean > float(s4.get("max_competitor_asd_mean", 0.35)):
+        _fail("stage4_purity", "crosstalk_overlap", f"ovl={overlap_ratio:.3f},bnd={vm.boundary_overlap_max:.3f}")
+    if min_sliding_sv_cos < float(s4.get("min_sliding_sv_cos", 0.42)):
+        _fail("stage4_purity", "speaker_switch", f"sv={min_sliding_sv_cos:.3f}")
+    if bgm_enr > float(s4.get("max_bgm_enr_db", -14.0)) or (brouhaha_snr_db is not None and brouhaha_snr_db < float(s4.get("min_hard_snr_db", 5.0))):
+        _fail("stage4_purity", "severe_background_interference", f"bgm={bgm_enr},snr={brouhaha_snr_db}")
+    if not reasons and act_sec < min_sp_s:
+        _fail("stage4_purity", "insufficient_clean_span", f"clean_sec={act_sec}<{min_sp_s}")
+
+    if reasons:
+        tier = "REJECTED"
+    else:
+        is_gold = (
+            eff_bw >= float(gc.get("min_eff_bandwidth_hz", 7000.0))
+            and clip_r <= float(gc.get("max_clipping_ratio", 0.0005))
+            and bgm_enr <= float(gc.get("max_bgm_enr_db", -18.0))
+            and overlap_ratio <= float(gc.get("max_overlap_ratio", 0.0))
+            and min_sliding_sv_cos >= float(gc.get("min_sliding_sv_cos", 0.52))
+            and vm.face_presence_ratio >= float(gc.get("min_face_presence_ratio", 0.95))
+            and vm.av_sync_mean >= float(gc.get("min_av_sync_mean", 0.55))
+            and (brouhaha_snr_db is None or brouhaha_snr_db >= float(gc.get("min_brouhaha_snr_db", 16.0)))
         )
-
-    # Check Tier-Silver (Phase-preserving complex spectral mask + mandatory SV fidelity check >= 0.85)
-    silv_fails: list[str] = []
-    if eff_bw < float(silv_c.get("min_eff_bandwidth_hz", 6800.0)):
-        silv_fails.append(f"bw<{silv_c.get('min_eff_bandwidth_hz', 6800.0)}({eff_bw})")
-    if clip_r > float(silv_c.get("max_clipping_ratio", 0.001)):
-        silv_fails.append(f"clip>{silv_c.get('max_clipping_ratio', 0.001)}({clip_r})")
-    if bgm_enr > float(silv_c.get("max_bgm_enr_db", -12.0)):
-        silv_fails.append(f"bgm_enr>{silv_c.get('max_bgm_enr_db', -12.0)}({bgm_enr})")
-    if overlap_ratio > float(silv_c.get("max_overlap_ratio", 0.02)):
-        silv_fails.append(f"ovl>{silv_c.get('max_overlap_ratio', 0.02)}({overlap_ratio:.3f})")
-    if min_sliding_sv_cos < float(silv_c.get("min_sliding_sv_cos", 0.75)):
-        silv_fails.append(f"sv<{silv_c.get('min_sliding_sv_cos', 0.75)}({min_sliding_sv_cos:.3f})")
-    if brouhaha_snr_db is None or brouhaha_snr_db < float(silv_c.get("min_brouhaha_snr_db", 18.0)):
-        silv_fails.append(f"snr<{silv_c.get('min_brouhaha_snr_db', 18.0)}({brouhaha_snr_db})")
-    if brouhaha_c50_db is None or brouhaha_c50_db < float(silv_c.get("min_brouhaha_c50_db", 12.0)):
-        silv_fails.append(f"c50<{silv_c.get('min_brouhaha_c50_db', 12.0)}({brouhaha_c50_db})")
-    if dnsmos.bak < float(silv_c.get("min_dnsmos_bak", 3.80)):
-        silv_fails.append(f"bak<{silv_c.get('min_dnsmos_bak', 3.80)}({dnsmos.bak})")
-    if dnsmos.sig < float(silv_c.get("min_dnsmos_sig", 3.20)):
-        silv_fails.append(f"sig<{silv_c.get('min_dnsmos_sig', 3.20)}({dnsmos.sig})")
-    if dnsmos.ovrl < float(silv_c.get("min_dnsmos_ovrl", 3.20)):
-        silv_fails.append(f"ovrl<{silv_c.get('min_dnsmos_ovrl', 3.20)}({dnsmos.ovrl})")
-
-    if not silv_fails:
-        purified = purify_phase_preserving_wiener(wav_hpf, speech_mask_25hz=speech_mask_25hz, sr=16000)
-        pur_cos = 1.0
-        if sv_embedder is not None and len(wav_hpf) >= 6400:
-            embs = sv_embedder.embed_segments([wav_hpf, purified])
-            pur_cos = round(float(np.dot(embs[0], embs[1])), 4)
-        min_pur_sv = float(silv_c.get("min_purified_sv_cos", 0.85))
-        if pur_cos >= min_pur_sv:
-            return (
-                CleanTargetAdmissionDecision(
-                    tier="TIER_SILVER",
-                    used_phase_mask_purifier=True,
-                    reject_reasons=[],
-                    eff_bandwidth_hz=eff_bw,
-                    clipping_ratio=clip_r,
-                    bgm_enr_db=bgm_enr,
-                    overlap_ratio=round(overlap_ratio, 4),
-                    min_sliding_sv_cos=round(min_sliding_sv_cos, 4),
-                    purified_raw_sv_cos=pur_cos,
-                    brouhaha_snr_db=brouhaha_snr_db,
-                    brouhaha_c50_db=brouhaha_c50_db,
-                    dnsmos_sig=dnsmos.sig,
-                    dnsmos_bak=dnsmos.bak,
-                    dnsmos_ovrl=dnsmos.ovrl,
-                    dnsmos_p808=dnsmos.p808,
-                ),
-                purified,
-            )
-        silv_fails.append(f"purified_sv<{min_pur_sv}({pur_cos})")
+        tier = "TIER_GOLD" if is_gold else "TIER_SILVER"
 
     return (
         CleanTargetAdmissionDecision(
-            tier="REJECTED",
+            tier=tier,
             used_phase_mask_purifier=False,
-            reject_reasons=silv_fails,
+            reject_reasons=reasons,
             eff_bandwidth_hz=eff_bw,
             clipping_ratio=clip_r,
             bgm_enr_db=bgm_enr,
-            overlap_ratio=round(overlap_ratio, 4),
-            min_sliding_sv_cos=round(min_sliding_sv_cos, 4),
-            purified_raw_sv_cos=None,
+            overlap_ratio=round(float(overlap_ratio), 4),
+            min_sliding_sv_cos=round(float(min_sliding_sv_cos), 4),
+            purified_raw_sv_cos=1.0 if tier != "REJECTED" else None,
             brouhaha_snr_db=brouhaha_snr_db,
             brouhaha_c50_db=brouhaha_c50_db,
-            dnsmos_sig=dnsmos.sig,
-            dnsmos_bak=dnsmos.bak,
-            dnsmos_ovrl=dnsmos.ovrl,
-            dnsmos_p808=dnsmos.p808,
+            dnsmos_sig=dns.sig,
+            dnsmos_bak=dns.bak,
+            dnsmos_ovrl=dns.ovrl,
+            dnsmos_p808=dns.p808,
+            active_speech_sec=act_sec,
+            active_rms_dbfs=act_rms,
+            global_av_lag_frames=vm.global_av_lag_frames,
+            failed_stage=f_stage,
+            reject_diagnostics=diag,
         ),
         wav_hpf,
     )

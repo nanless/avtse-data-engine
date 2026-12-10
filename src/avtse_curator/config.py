@@ -87,10 +87,10 @@ class CuratorConfig:
                 "pipeline.normalize_audio MUST remain False for silence-suppressing AV-TSE"
             )
 
-        gold_bak = float(self.get("quality_gates.tier_gold.min_dnsmos_bak", 4.10))
-        silv_bak = float(self.get("quality_gates.tier_silver.min_dnsmos_bak", 3.80))
-        if gold_bak < silv_bak:
-            raise ValueError(f"tier_gold.min_dnsmos_bak ({gold_bak}) < tier_silver ({silv_bak})")
+        gold_bw = float(self.get("quality_gates.tier_gold.min_eff_bandwidth_hz", 7000.0))
+        s1_bw = float(self.get("quality_gates.stage1_signal.min_eff_bandwidth_hz", 6400.0))
+        if gold_bw < s1_bw:
+            raise ValueError(f"tier_gold.min_eff_bandwidth_hz ({gold_bw}) < stage1 ({s1_bw})")
 
         r_sum = (
             float(self.get("dynamic_mixing.target_ratio_ss", 0.42))

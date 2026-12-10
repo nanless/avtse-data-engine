@@ -135,36 +135,31 @@ def test_five_stage_gates_tier_gold_silver_sv_veto_and_reject() -> None:
     assert not dec_gold.used_phase_mask_purifier
     assert len(out_gold) == len(wav)
 
-    # 2. Silver admission
-    dec_silv, _ = evaluate_five_stage_clean_gates(
+    # 2. Silver admission (naturally reverberant low-C50 / low-BAK clip preserved untouched!)
+    dec_silv, out_silv = evaluate_five_stage_clean_gates(
         wav,
         speech_mask_25hz=mask_25hz,
         overlap_ratio=0.01,
-        min_sliding_sv_cos=0.79,
-        brouhaha_snr_db=20.5,
-        brouhaha_c50_db=14.5,
-        dnsmos=DNSMOSScores(sig=3.35, bak=3.92, ovrl=3.26, p808=3.55),
+        min_sliding_sv_cos=0.49,
+        brouhaha_snr_db=14.5,
+        brouhaha_c50_db=5.2,
+        dnsmos=DNSMOSScores(sig=3.10, bak=3.20, ovrl=2.85, p808=3.10),
         gates_cfg=gates_cfg,
     )
     assert dec_silv.tier == "TIER_SILVER"
-    assert dec_silv.used_phase_mask_purifier
+    assert not dec_silv.used_phase_mask_purifier
+    assert np.allclose(out_silv, out_gold)
 
-    # 3. Silver vetoed when post-purification voiceprint cosine drops below 0.85!
-    class _OrthogonalMockSV:
-        def embed_segments(self, segs):
-            _ = segs
-            return np.array([[1.0, 0.0], [0.5, 0.866]], dtype=np.float32)
-
-    dec_veto, _ = evaluate_five_stage_clean_gates(
+    # 3. Speaker switch / impostor bleed rejected
+    dec_sw, _ = evaluate_five_stage_clean_gates(
         wav,
         speech_mask_25hz=mask_25hz,
-        overlap_ratio=0.01,
-        min_sliding_sv_cos=0.79,
-        brouhaha_snr_db=20.5,
-        brouhaha_c50_db=14.5,
-        dnsmos=DNSMOSScores(sig=3.35, bak=3.92, ovrl=3.26, p808=3.55),
+        overlap_ratio=0.0,
+        min_sliding_sv_cos=0.25,
+        brouhaha_snr_db=22.0,
+        brouhaha_c50_db=10.0,
+        dnsmos=DNSMOSScores(sig=3.40, bak=3.80, ovrl=3.20, p808=3.50),
         gates_cfg=gates_cfg,
-        sv_embedder=_OrthogonalMockSV(),
     )
-    assert dec_veto.tier == "REJECTED"
-    assert any("purified_sv" in r for r in dec_veto.reject_reasons)
+    assert dec_sw.tier == "REJECTED"
+    assert "speaker_switch" in dec_sw.reject_reasons

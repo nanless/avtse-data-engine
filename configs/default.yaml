@@ -4,7 +4,7 @@
 # ==============================================================================
 
 pipeline:
-  version: "1.0.0"
+  version: "2.1.0"
   video_fps: 25
   audio_sample_rate: 16000
   samples_per_video_frame: 640   # Exact integer lock: 16000 / 25 = 640 (40.0ms/frame)
@@ -16,7 +16,7 @@ paths:
   companion_multimodal_root: "/aispeech-cfs/voiceprint/data/multimodal"
   shm_staging_dir: "/dev/shm/avtse_engine_work"
   min_shm_free_mb: 4096
-  output_root: "./outputs/avtse_curated_v1"
+  output_root: "./outputs/avtse_curated_v2"
 
 models:
   nemotron3_diar_onnx: "/root/group-shared/voiceprint/annotation_v2_20261125/models_v80/nemotron-3-diarization-onnx/onnx/model.onnx"
@@ -41,19 +41,19 @@ visual:
 arbitration_fsm:
   # Platinum self-enrollment pass thresholds (Pass 1)
   platinum_min_dur_s: 1.2
-  platinum_asd_min: 0.80
-  platinum_other_asd_max: 0.15
-  platinum_vad_min: 0.75
-  platinum_ovl_max: 0.12
-  platinum_sync_min: 0.65
+  platinum_asd_min: 0.65
+  platinum_other_asd_max: 0.20
+  platinum_vad_min: 0.65
+  platinum_ovl_max: 0.18
+  platinum_sync_min: 0.52
 
   # 25Hz 4-state frame routing thresholds (Pass 2)
   state_a_clean:
     vad_min: 0.55
     ovl_max: 0.28
-    asd_min: 0.60
-    sync_min: 0.50
-    sv_min: 0.52
+    asd_min: 0.48
+    sync_min: 0.44
+    sv_min: 0.46
   state_a_overlap:
     ovl_min: 0.28
     asd_min: 0.68
@@ -81,29 +81,33 @@ arbitration_fsm:
 
 quality_gates:
   hpf_cutoff_hz: 20.0
+  stage1_signal:
+    min_active_speech_sec: 1.20
+    min_active_rms_dbfs: -48.0
+    max_clipping_ratio: 0.0020
+    min_eff_bandwidth_hz: 6400.0
+  stage2_visual:
+    min_face_presence_ratio: 0.85
+    anchor_max_norm_dist: 0.28
+  stage3_av_sync:
+    min_av_sync_mean: 0.42
+    min_asd_target_mean: 0.42
+  stage4_purity:
+    max_overlap_ratio: 0.05
+    max_boundary_overlap: 0.38
+    max_competitor_asd_mean: 0.35
+    min_sliding_sv_cos: 0.42
+    max_bgm_enr_db: -14.0
+    min_hard_snr_db: 5.0
   tier_gold:
-    min_eff_bandwidth_hz: 7200.0
+    min_eff_bandwidth_hz: 7000.0
     max_clipping_ratio: 0.0005
-    max_bgm_enr_db: -22.0        # Instrumental-to-vocal energy ratio <= -22 dB (100% raw waveform kept)
+    max_bgm_enr_db: -18.0
     max_overlap_ratio: 0.0
-    min_sliding_sv_cos: 0.82
-    min_brouhaha_snr_db: 25.0
-    min_brouhaha_c50_db: 18.0    # Prevents double-reverberation when convolving synthetic RIRs
-    min_dnsmos_bak: 4.10         # Gate strictly on BAK (background cleanliness), NOT OVRL>=4.0!
-    min_dnsmos_sig: 3.50
-    min_dnsmos_ovrl: 3.40
-  tier_silver:
-    min_eff_bandwidth_hz: 6800.0
-    max_clipping_ratio: 0.001
-    max_bgm_enr_db: -12.0        # -22 dB < ENR <= -12 dB routed through phase-preserving spectral mask
-    max_overlap_ratio: 0.02
-    min_sliding_sv_cos: 0.75
-    min_purified_sv_cos: 0.85    # Post-purification ReDimNet2-Plus(raw, clean) >= 0.85 mandatory
-    min_brouhaha_snr_db: 18.0
-    min_brouhaha_c50_db: 12.0
-    min_dnsmos_bak: 3.80
-    min_dnsmos_sig: 3.20
-    min_dnsmos_ovrl: 3.20
+    min_sliding_sv_cos: 0.52
+    min_face_presence_ratio: 0.95
+    min_av_sync_mean: 0.55
+    min_brouhaha_snr_db: 16.0
 
 dynamic_mixing:
   episode_min_s: 15.0
@@ -120,12 +124,14 @@ dynamic_mixing:
   qs_hard_lip_motion_prob: 0.30  # 30% of QS uses non-vocal lip motion / desynced open-mouth video
   av_jitter_prob: 0.50
   av_jitter_max_frames: 3        # +-3 frames (+-120ms @ 25fps) global A/V offset robustness
+  post_lock_occlusion_prob: 0.65
   visual_occlusion_prob: 0.35
   full_visual_dropout_prob: 0.10
   rir:
     enabled: true
     rt60_range_s: [0.15, 0.70]
-    early_reflection_ms: 50.0    # Target GT = direct sound + first 50ms early reflections
+    early_reflection_ms: 50.0
+    natural_reverb_c50_guard_db: 15.0    # Target GT = direct sound + first 50ms early reflections
 
 loss:
   stft_weight: 0.5

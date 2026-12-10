@@ -25,7 +25,11 @@ from avtse_curator.audio.dsp import apply_half_hann_fade
 from avtse_curator.dataset.rir_acoustics import convolve_rir_same_length, sample_shared_room_rirs
 from avtse_curator.dataset.visual_augment import (
     apply_global_av_micro_jitter,
-    apply_natural_lip_occlusion_or_dropout,
+    OCCLUSION_SOURCE_DROPOUT,
+    OCCLUSION_SOURCE_REAL,
+    OCCLUSION_SOURCE_SYNTHETIC,
+    apply_post_lock_occlusion_event,
+    compute_occlusion_elapsed_sec_25hz,
     apply_piecewise_freeze_and_catchup,
     palindrome_loop_frames,
     synthesize_natural_micro_motion_from_closed_frame,
@@ -46,7 +50,10 @@ class CleanSpeechClipItem:
     speaker_group_id: str          # `youtube_id` or `corpus:speaker_id` for same-speaker stitching
     face_rgb: np.ndarray           # uint8 (T, H, W, 3) @ 25fps
     clean_audio_16k: np.ndarray    # float32 (T * 640,) @ 16kHz
-    silent_face_rgb: np.ndarray | None = None  # Optional authentic State-B frames of the SAME speaker
+    silent_face_rgb: np.ndarray | None = None
+    brouhaha_c50_db: float | None = None
+    real_occlusion_type_25hz: np.ndarray | None = None
+    real_occlusion_severity_25hz: np.ndarray | None = None
 
 
 def _rms(x: np.ndarray) -> float:
@@ -222,6 +229,10 @@ class LongFormAVTSEDataset(Dataset):
         target_dry = np.zeros(total_samples, dtype=np.float32)
         target_video = np.zeros((total_frames, H, W, 3), dtype=np.uint8)
         target_pvad = np.zeros(total_frames, dtype=np.float32)
+        occ_type_25hz = np.zeros(total_frames, dtype=np.int64)
+        occ_src_25hz = np.zeros(total_frames, dtype=np.int64)
+        occ_sev_25hz = np.zeros(total_frames, dtype=np.float32)
+        turn_c50s: list[float] = []
         hard_neg_prob = float(self.cfg.get("qs_hard_lip_motion_prob", 0.30))
         fade_ms = float(self.cfg.get("crossfade_ms", 20.0))
 
@@ -242,6 +253,14 @@ class LongFormAVTSEDataset(Dataset):
                 )
                 target_dry[cursor_f * spf : (cursor_f + seg_f) * spf] = s_wav
                 target_pvad[cursor_f : cursor_f + seg_f] = 1.0
+                if item.brouhaha_c50_db is not None and math.isfinite(float(item.brouhaha_c50_db)):
+                    turn_c50s.append(float(item.brouhaha_c50_db))
+                if item.real_occlusion_type_25hz is not None and len(item.real_occlusion_type_25hz) >= seg_f:
+                    rt = np.asarray(item.real_occlusion_type_25hz[:seg_f], dtype=np.int64)
+                    occ_type_25hz[cursor_f : cursor_f + seg_f] = rt
+                    occ_src_25hz[cursor_f : cursor_f + seg_f] = np.where(rt > 0, OCCLUSION_SOURCE_REAL, 0)
+                    if item.real_occlusion_severity_25hz is not None and len(item.real_occlusion_severity_25hz) >= seg_f:
+                        occ_sev_25hz[cursor_f : cursor_f + seg_f] = item.real_occlusion_severity_25hz[:seg_f]
                 cursor_f += seg_f
                 is_speaking_turn = False
             else:
@@ -262,18 +281,23 @@ class LongFormAVTSEDataset(Dataset):
 
         rir_cfg = self.cfg.get("rir", {})
         use_rir = bool(rir_cfg.get("enabled", True))
+        c50_guard = float(rir_cfg.get("natural_reverb_c50_guard_db", 15.0))
+        target_is_nat_reverb = bool(turn_c50s and float(np.median(turn_c50s)) < c50_guard)
+        target_used_synth_rir = False
         if use_rir:
             rt_rng = tuple(rir_cfg.get("rt60_range_s", [0.15, 0.70]))
             early_ms = float(rir_cfg.get("early_reflection_ms", 50.0))
             rir_bundle = sample_shared_room_rirs(
-                rng,
-                n_interferers=n_interf,
-                rt60_range_s=(float(rt_rng[0]), float(rt_rng[1])),
-                early_reflection_ms=early_ms,
-                sr=16000,
+                rng, n_interferers=n_interf, rt60_range_s=(float(rt_rng[0]), float(rt_rng[1])),
+                early_reflection_ms=early_ms, sr=16000,
             )
-            target_mix_comp = convolve_rir_same_length(target_dry, rir_bundle.target_rir_full)
-            target_gt = convolve_rir_same_length(target_dry, rir_bundle.target_rir_early)
+            if target_is_nat_reverb:
+                target_mix_comp = target_dry.copy()
+                target_gt = target_dry.copy()
+            else:
+                target_mix_comp = convolve_rir_same_length(target_dry, rir_bundle.target_rir_full)
+                target_gt = convolve_rir_same_length(target_dry, rir_bundle.target_rir_early)
+                target_used_synth_rir = True
         else:
             rir_bundle = None
             target_mix_comp = target_dry.copy()
@@ -341,14 +365,30 @@ class LongFormAVTSEDataset(Dataset):
         if rng.random() < 0.20:
             vid_aug = apply_piecewise_freeze_and_catchup(vid_aug, rng)
 
-        full_drop_p = float(self.cfg.get("full_visual_dropout_prob", 0.10))
-        part_occ_p = float(self.cfg.get("visual_occlusion_prob", 0.35))
-        if rng.random() < full_drop_p:
-            vid_aug, occ_mask = apply_natural_lip_occlusion_or_dropout(vid_aug, rng, full_blackout=True)
-        elif rng.random() < part_occ_p:
-            vid_aug, occ_mask = apply_natural_lip_occlusion_or_dropout(vid_aug, rng, full_blackout=False)
-        else:
-            occ_mask = np.zeros(total_frames, dtype=bool)
+        vis_act_idx = np.flatnonzero((target_pvad > 0.5) & (occ_type_25hz == 0))
+        req_lock = min(int(rng.integers(25, 50)), max(8, len(vis_act_idx) // 3)) if len(vis_act_idx) > 0 else 20
+        t_lock = int(vis_act_idx[req_lock - 1]) + 1 if len(vis_act_idx) >= req_lock else min(25, total_frames // 3)
+        p_occ = float(self.cfg.get("post_lock_occlusion_prob", 0.65))
+        if t_lock + 16 < total_frames and rng.random() < p_occ:
+            rem_post = total_frames - t_lock
+            hb = int(rng.choice([0, 1, 2], p=[0.30, 0.35, 0.35]))
+            if hb == 2 and rem_post >= 132:
+                olen = int(rng.integers(130, min(250, rem_post) + 1))
+            elif hb >= 1 and rem_post >= 52:
+                olen = int(rng.integers(50, min(126, rem_post) + 1))
+            else:
+                olen = int(rng.integers(16, min(50, rem_post) + 1))
+            ost = int(rng.integers(t_lock, max(t_lock + 1, total_frames - olen + 1)))
+            oed = min(total_frames, ost + olen)
+            otype = int(rng.choice([1, 2, 3]))
+            osrc = OCCLUSION_SOURCE_DROPOUT if rng.random() < 0.30 else OCCLUSION_SOURCE_SYNTHETIC
+            vid_aug, osev = apply_post_lock_occlusion_event(vid_aug, rng, start_frame=ost, end_frame=oed, occlusion_type=otype, occlusion_source=osrc)
+            upd = osev >= occ_sev_25hz[ost:oed]
+            occ_type_25hz[ost:oed] = np.where(upd, otype, occ_type_25hz[ost:oed])
+            occ_src_25hz[ost:oed] = np.where(upd, osrc, occ_src_25hz[ost:oed])
+            occ_sev_25hz[ost:oed] = np.maximum(occ_sev_25hz[ost:oed], osev)
+        occ_mask = occ_type_25hz > 0
+        occ_elapsed = compute_occlusion_elapsed_sec_25hz(occ_type_25hz)
 
         video_tensor = torch.from_numpy(np.ascontiguousarray(vid_aug)).permute(0, 3, 1, 2).float() / 255.0
 
@@ -359,6 +399,11 @@ class LongFormAVTSEDataset(Dataset):
             "target_pvad": torch.from_numpy(np.ascontiguousarray(target_pvad, dtype=np.float32)),
             "regime_25hz": torch.from_numpy(regime_25hz),
             "visual_occluded_25hz": torch.from_numpy(occ_mask),
+            "occlusion_type_25hz": torch.from_numpy(occ_type_25hz),
+            "occlusion_source_25hz": torch.from_numpy(occ_src_25hz),
+            "occlusion_severity_25hz": torch.from_numpy(occ_sev_25hz),
+            "occlusion_elapsed_sec_25hz": torch.from_numpy(occ_elapsed),
+            "target_used_synthetic_rir": torch.tensor(target_used_synth_rir, dtype=torch.bool),
         }
 
 
@@ -375,6 +420,10 @@ def collate_avtse_batch(batch: Sequence[Mapping[str, Any]]) -> dict[str, torch.T
     pvad_b = torch.zeros((B, max_frames), dtype=torch.float32)
     reg_b = torch.zeros((B, max_frames), dtype=torch.long)
     occ_b = torch.zeros((B, max_frames), dtype=torch.bool)
+    otype_b = torch.zeros((B, max_frames), dtype=torch.long)
+    osrc_b = torch.zeros((B, max_frames), dtype=torch.long)
+    osev_b = torch.zeros((B, max_frames), dtype=torch.float32)
+    oel_b = torch.zeros((B, max_frames), dtype=torch.float32)
     valid_f = torch.zeros(B, dtype=torch.long)
 
     for i, item in enumerate(batch):
@@ -386,6 +435,11 @@ def collate_avtse_batch(batch: Sequence[Mapping[str, Any]]) -> dict[str, torch.T
         pvad_b[i, :tf] = item["target_pvad"]
         reg_b[i, :tf] = item["regime_25hz"]
         occ_b[i, :tf] = item["visual_occluded_25hz"]
+        if "occlusion_type_25hz" in item:
+            otype_b[i, :tf] = item["occlusion_type_25hz"]
+            osrc_b[i, :tf] = item["occlusion_source_25hz"]
+            osev_b[i, :tf] = item["occlusion_severity_25hz"]
+            oel_b[i, :tf] = item["occlusion_elapsed_sec_25hz"]
         valid_f[i] = tf
 
     return {
@@ -399,5 +453,9 @@ def collate_avtse_batch(batch: Sequence[Mapping[str, Any]]) -> dict[str, torch.T
         "target_pvad": pvad_b,
         "regime_25hz": reg_b,
         "visual_occluded_25hz": occ_b,
+        "occlusion_type_25hz": otype_b,
+        "occlusion_source_25hz": osrc_b,
+        "occlusion_severity_25hz": osev_b,
+        "occlusion_elapsed_sec_25hz": oel_b,
         "valid_frames_25hz": valid_f,
     }

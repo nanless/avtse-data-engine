@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "avtse-data-engine"
-version = "1.0.0"
+version = "2.1.0"
 description = "Unified Multi-Corpus Long-Form Audio-Visual Target Speaker Extraction (AV-TSE) Data Curation, Tri-Modal 25Hz Active-Speaker Arbitration, Clean Vocal Purification, and 4-State Dynamic Mixing Engine (AVSpeech, VoxCeleb2, LRS3, CANDOR, RoomReader & Wild Video Corpora)"
 readme = "README.md"
 requires-python = ">=3.10"

@@ -168,19 +168,47 @@ class Nemotron3Diarizer25Hz:
         if n_frames_25hz <= 0:
             return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32)
         probs_10ms = self.predict_10ms_probs(wav_16k)
-        target_10ms = n_frames_25hz * 4
-        padded = np.zeros((target_10ms, 8), dtype=np.float32)
-        copy_n = min(target_10ms, probs_10ms.shape[0])
-        if copy_n > 0:
-            padded[:copy_n] = probs_10ms[:copy_n]
-        # Sort 8 speaker probabilities descending at each 10ms step:
-        # top-1 == any-speaker VAD; top-2 == >=2 concurrent speakers (overlap)!
-        sorted_p = np.sort(padded, axis=1)[:, ::-1]
-        vad_10ms = sorted_p[:, 0]
-        ovl_10ms = sorted_p[:, 1]
-        p_vad_25hz = vad_10ms.reshape(n_frames_25hz, 4).mean(axis=1).astype(np.float32)
-        p_ovl_25hz = ovl_10ms.reshape(n_frames_25hz, 4).max(axis=1).astype(np.float32)
-        return p_vad_25hz, p_ovl_25hz
+        return pool_10ms_probs_to_25hz_vad_and_overlap(probs_10ms, n_frames_25hz)
+
+
+def _medfilt3_1d(x: np.ndarray) -> np.ndarray:
+    """Edge-padded 3-tap (120ms @ 25Hz) median filter removing 1-frame slot-handover glitches."""
+    if len(x) < 3:
+        return x.astype(np.float32, copy=True)
+    padded = np.pad(x.astype(np.float32), (1, 1), mode="edge")
+    return np.median(
+        np.stack([padded[:-2], padded[1:-1], padded[2:]], axis=1), axis=1
+    ).astype(np.float32)
+
+
+def pool_10ms_probs_to_25hz_vad_and_overlap(
+    probs_10ms: np.ndarray,
+    n_frames_25hz: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pool 10ms 8-speaker probabilities `(T_10ms, 8)` onto 25Hz `(n_frames_25hz,)` grid.
+
+    Reverberation-invariance invariant:
+      - `p_vad_25hz` takes max over 8 slots at 10ms BEFORE averaging 4x10ms (immune to mid-frame slot flips).
+      - `p_ovl_25hz` averages per speaker slot over 4x10ms BEFORE taking 2nd-largest slot + 3-tap median
+        filter, attenuating isolated 10ms diffuse room-reflection spikes by 4x while passing genuine
+        >=80-120ms 2-speaker crosstalk unattenuated.
+    """
+    if n_frames_25hz <= 0:
+        return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32)
+    target_10ms = n_frames_25hz * 4
+    padded = np.zeros((target_10ms, 8), dtype=np.float32)
+    copy_n = min(target_10ms, int(probs_10ms.shape[0]))
+    if copy_n > 0:
+        padded[:copy_n] = probs_10ms[:copy_n]
+        if copy_n < target_10ms:
+            padded[copy_n:] = probs_10ms[copy_n - 1 : copy_n]
+
+    blk = padded.reshape(n_frames_25hz, 4, 8)
+    p_vad_25hz = blk.max(axis=2).mean(axis=1).astype(np.float32)
+    slot_mean_25hz = blk.mean(axis=1)
+    p_ovl_raw = np.partition(slot_mean_25hz, -2, axis=1)[:, -2].astype(np.float32)
+    p_ovl_25hz = _medfilt3_1d(p_ovl_raw)
+    return p_vad_25hz, p_ovl_25hz
 
 
 # ==============================================================================

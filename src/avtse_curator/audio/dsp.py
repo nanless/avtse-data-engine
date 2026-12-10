@@ -1,129 +1,116 @@
-"""Physical acoustic signal processing: 20Hz HPF, bandwidth verification, BGM ratio & Half-Hann fading."""
+"""Physical acoustic signal processing: 20Hz HPF, bandwidth verification, tonal BGM ENR & Half-Hann fading."""
 from __future__ import annotations
 
 import math
 
-import librosa
 import numpy as np
 import scipy.ndimage as ndi
 import scipy.signal as sig
 
 
 def apply_20hz_highpass(wav_16k: np.ndarray, cutoff_hz: float = 20.0, sr: int = 16000) -> np.ndarray:
-    """Zero-phase 4th-order Butterworth high-pass filter removing infrasonic rumble & DC offset."""
     arr = np.asarray(wav_16k, dtype=np.float32).reshape(-1)
     if arr.size < 64 or cutoff_hz <= 0.0:
         return arr.copy()
     sos = sig.butter(4, float(cutoff_hz), btype="highpass", fs=float(sr), output="sos")
-    filtered = sig.sosfiltfilt(sos, arr.astype(np.float64))
-    return np.ascontiguousarray(filtered, dtype=np.float32)
+    return np.ascontiguousarray(sig.sosfiltfilt(sos, arr.astype(np.float64)), dtype=np.float32)
 
 
 def compute_clipping_ratio(wav: np.ndarray, clip_thresh: float = 0.995) -> float:
     arr = np.asarray(wav, dtype=np.float32).reshape(-1)
+    return 0.0 if arr.size == 0 else float(np.mean(np.abs(arr) >= float(clip_thresh)))
+
+
+def compute_active_rms_dbfs(wav_16k: np.ndarray, speech_mask_25hz: np.ndarray | None = None, sr: int = 16000) -> float:
+    arr = np.asarray(wav_16k, dtype=np.float64).reshape(-1)
     if arr.size == 0:
-        return 0.0
-    return float(np.mean(np.abs(arr) >= float(clip_thresh)))
+        return -120.0
+    if speech_mask_25hz is not None and len(speech_mask_25hz) > 0:
+        spf = max(1, int(sr) // 25)
+        nf = min(len(speech_mask_25hz), arr.size // spf)
+        m = np.asarray(speech_mask_25hz[:nf], dtype=bool)
+        if nf > 0 and np.any(m):
+            act = arr[: nf * spf].reshape(nf, spf)[m].reshape(-1)
+            return round(20.0 * math.log10(max(float(np.sqrt(np.mean(act**2))), 1e-6)), 2)
+    return round(20.0 * math.log10(max(float(np.sqrt(np.mean(arr**2))), 1e-6)), 2)
 
 
 def estimate_effective_bandwidth_hz(wav_16k: np.ndarray, sr: int = 16000, rolloff_db: float = -38.0) -> float:
-    """Scale-invariant Welch PSD effective upper cutoff frequency detector (catches fake-16kHz upsampled 8kHz)."""
     arr = np.asarray(wav_16k, dtype=np.float64).reshape(-1)
     if arr.size < 512:
         return 0.0
     rms = float(np.sqrt(np.mean(arr**2)))
     if rms < 1e-7:
         return 0.0
-    normed = arr / rms
-    freqs, pxx = sig.welch(normed, fs=float(sr), nperseg=min(1024, arr.size))
-    ref_mask = (freqs >= 300.0) & (freqs <= 3200.0)
-    if not np.any(ref_mask):
+    freqs, pxx = sig.welch(arr / rms, fs=float(sr), nperseg=min(1024, arr.size))
+    ref_m = (freqs >= 300.0) & (freqs <= 3200.0)
+    if not np.any(ref_m):
         return 0.0
-    ref_db = 10.0 * math.log10(float(np.mean(pxx[ref_mask])) + 1e-14)
-    pxx_db = 10.0 * np.log10(pxx + 1e-14)
-    active_bins = freqs[pxx_db >= (ref_db + float(rolloff_db))]
-    if active_bins.size == 0:
-        return 0.0
-    return round(float(np.max(active_bins)), 1)
+    ref_db = 10.0 * math.log10(float(np.mean(pxx[ref_m])) + 1e-14)
+    act_b = freqs[10.0 * np.log10(pxx + 1e-14) >= (ref_db + float(rolloff_db))]
+    return 0.0 if act_b.size == 0 else round(float(np.max(act_b)), 1)
 
 
 def estimate_bgm_accompaniment_enr_db(
-    wav_16k: np.ndarray,
-    speech_mask_25hz: np.ndarray | None = None,
-    sr: int = 16000,
+    wav_16k: np.ndarray, speech_mask_25hz: np.ndarray | None = None, sr: int = 16000,
 ) -> float:
-    """Estimate background music / non-speech accompaniment energy ratio `ENR_inst` (dB).
-
-    Combines:
-      1. Interior non-speech pause residual floor (eroded by 1 video frame = 40ms from
-         speech onset/offset transitions to avoid consonant tail leakage), and
-      2. Tonal horizontal-ridge harmonic accompaniment decomposition (`>510ms` temporal
-         persistence standing prominently above the local `~530Hz` vertical spectral floor),
-         catching continuous background music chords/drones (`>-22 dB`) even during uninterrupted speech
-         without false-triggering on broadband speech formants or unvoiced fricatives.
-    """
+    """SWIPE-comb vocal-cancelled sustained polyphonic tonal BGM ratio (immune to room reverb & held vowels)."""
+    _ = speech_mask_25hz
     arr = np.asarray(wav_16k, dtype=np.float32).reshape(-1)
     if arr.size < 1600:
         return 0.0
+    n_fft, win, hop = 2048, min(1536, arr.size), 320
+    _, _, z_stft = sig.stft(arr, fs=float(sr), window="hann", nperseg=win, noverlap=max(0, win - hop), nfft=n_fft, boundary="zeros", padded=True)
+    mag = np.abs(z_stft).astype(np.float32)
+    nb, nf = mag.shape
+    if nf < 5:
+        return -60.0
+    tw = min(31, nf if nf % 2 == 1 else max(3, nf - 1))
+    sh = ndi.median_filter(mag, size=(1, max(3, tw)), mode="nearest")
+    bf = ndi.percentile_filter(sh, percentile=25, size=(45, 1), mode="nearest")
+    ex = np.maximum(sh - 3.10 * bf, 0.0)
+    gn = np.where(sh > 1e-12, np.clip(ex / (0.45 * sh + 1e-12), 0.0, 1.0), 0.0)
+    tr = np.minimum(mag, sh * gn)
+    df = float(sr) / float(n_fft)
+    bhz = np.arange(nb, dtype=np.float32) * df
+    bm = (bhz >= 80.0) & (bhz <= 5200.0)
+    f0g = np.arange(85.0, 341.0, 1.5, dtype=np.float32)
+    rsq = (tr**2) * bm[:, None]
+    r3 = ndi.uniform_filter1d(rsq, size=3, axis=0, mode="constant") * 3.0
+    scs = np.zeros((len(f0g), nf), dtype=np.float32)
+    for ki in range(1, 37):
+        phz = f0g * float(ki)
+        vf = phz <= 5200.0
+        if not np.any(vf):
+            break
+        pb = np.clip(np.round(phz[vf] / df).astype(np.int32), 0, nb - 1)
+        vb = np.clip(np.round((f0g[vf] * (float(ki) - 0.5)) / df).astype(np.int32), 0, nb - 1)
+        scs[vf] += (1.0 / math.pow(float(ki), 0.35)) * (r3[pb] - 0.65 * r3[vb])
+    bfi = np.argmax(scs, axis=0)
+    bf0 = f0g[bfi]
+    acc = tr.copy()
+    for ti in range(nf):
+        if scs[bfi[ti], ti] <= 0.0:
+            continue
+        f0t = float(bf0[ti])
+        for kh in range(1, int(5200.0 // f0t) + 1):
+            cb = int(round(kh * f0t / df))
+            hw = min(5, max(2, int(round(0.025 * kh * f0t / df))))
+            acc[max(0, cb - hw) : min(nb, cb + hw + 1), ti] = 0.0
+    ab, tb = acc * bm[:, None], mag * bm[:, None]
+    ve = float(np.sum(np.maximum(tb - ab, 0.0) ** 2)) + 1e-10
+    ie = float(np.sum(ab**2)) + 1e-14
+    return round(float(np.clip(10.0 * math.log10(ie / ve), -60.0, 0.0)), 2)
 
-    stft = librosa.stft(arr, n_fft=512, hop_length=160, win_length=400)
-    mag = np.abs(stft)
-    n_frames_stft = mag.shape[1]
-    t_win = min(51, n_frames_stft if n_frames_stft % 2 == 1 else max(1, n_frames_stft - 1))
-    # 1) Temporal median (~510ms) isolates sustained stationary lines vs transient speech syllables (~150-250ms)
-    sustained_horiz = sig.medfilt2d(mag, kernel_size=(1, max(3, t_win)))
-    # 2) Vertical median (17 bins ≈ 531Hz) estimates broadband spectral envelope;
-    #    subtracting 1.4x vertical floor leaves only narrowband tonal harmonic BGM ridges/chords/drones.
-    broadband_floor = sig.medfilt2d(sustained_horiz, kernel_size=(17, 1))
-    tonal_ridge = np.minimum(mag, np.maximum(sustained_horiz - 1.40 * broadband_floor, 0.0))
 
-    vocal_energy = float(np.sum(np.maximum(mag - tonal_ridge, 0.0) ** 2)) + 1e-10
-    inst_energy = float(np.sum(tonal_ridge**2)) + 1e-14
-    tonal_enr = float(np.clip(10.0 * math.log10(inst_energy / vocal_energy), -60.0, 0.0))
-
-    if speech_mask_25hz is not None and len(speech_mask_25hz) > 0:
-        spf = sr // 25
-        n_f = min(len(speech_mask_25hz), len(arr) // spf)
-        if n_f >= 4:
-            frames = arr[: n_f * spf].reshape(n_f, spf)
-            sp_m = speech_mask_25hz[:n_f].astype(bool)
-            # Dilate speech mask by 1 frame (40ms) on each boundary when measuring pause floor
-            sp_dilated = ndi.binary_dilation(sp_m, iterations=1)
-            ns_interior = ~sp_dilated
-            ns_m = ns_interior if np.any(ns_interior) else (~sp_m)
-            if np.any(sp_m) and np.any(ns_m):
-                p_sp = float(np.mean(frames[sp_m].astype(np.float64) ** 2)) + 1e-10
-                p_ns = float(np.mean(frames[ns_m].astype(np.float64) ** 2)) + 1e-14
-                pause_enr = float(np.clip(10.0 * math.log10(p_ns / p_sp), -60.0, 0.0))
-                return round(float(max(pause_enr, tonal_enr)), 2)
-
-    # Pure continuous speech clip with no pauses: combine 10th-percentile frame floor with tonal BGM ridge detector
-    hop = 160
-    n_h = len(arr) // hop
-    fr_e = np.mean(arr[: n_h * hop].reshape(n_h, hop).astype(np.float64) ** 2, axis=1) + 1e-14
-    p90 = float(np.percentile(fr_e, 90))
-    p10 = float(np.percentile(fr_e, 10))
-    floor_db = float(np.clip(10.0 * math.log10(p10 / max(p90, 1e-10)), -60.0, 0.0))
-    return round(float(max(floor_db, tonal_enr)), 2)
-
-
-def apply_half_hann_fade(
-    wav: np.ndarray,
-    *,
-    fade_ms: float = 20.0,
-    sr: int = 16000,
-    fade_in: bool = True,
-    fade_out: bool = True,
-) -> np.ndarray:
-    """Apply smooth raised-cosine (`Half-Hann`) boundary ramps eliminating click shortcut artifacts."""
+def apply_half_hann_fade(wav: np.ndarray, *, fade_ms: float = 20.0, sr: int = 16000, fade_in: bool = True, fade_out: bool = True) -> np.ndarray:
     out = np.asarray(wav, dtype=np.float32).reshape(-1).copy()
-    n_fade = min(len(out) // 2, max(1, int(round(float(fade_ms) * 1e-3 * sr))))
-    if n_fade <= 1:
+    nf = min(len(out) // 2, max(1, int(round(float(fade_ms) * 1e-3 * sr))))
+    if nf <= 1:
         return out
-    t = np.linspace(0.0, math.pi / 2.0, n_fade, dtype=np.float32)
-    ramp_in = np.sin(t) ** 2
+    r = np.sin(np.linspace(0.0, math.pi / 2.0, nf, dtype=np.float32)) ** 2
     if fade_in:
-        out[:n_fade] *= ramp_in
+        out[:nf] *= r
     if fade_out:
-        out[-n_fade:] *= ramp_in[::-1]
+        out[-nf:] *= r[::-1]
     return out

@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import Counter
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 import time
 from typing import Any
@@ -34,17 +35,19 @@ from avtse_curator.io.corpus_adapters import (
     LongFormDialogCorpusAdapter,
 )
 from avtse_curator.io.tos_conformed import DecodedAVClip
-from avtse_curator.pipeline.quality_gates import evaluate_five_stage_clean_gates
+from avtse_curator.pipeline.quality_gates import compute_visual_span_gate_metrics, evaluate_five_stage_clean_gates
 from avtse_curator.pipeline.state_machine import (
     STATE_A_CLEAN,
     STATE_B_HARD_MOTION,
     STATE_B_HARD_STILL,
     STATE_B_STATIC,
+    STATE_C_OCCLUDED,
     compute_two_pass_voiceprint_trajectory,
+    extract_best_cutfree_clean_segment,
     run_trimodal_25hz_fsm,
 )
 from avtse_curator.visual.asd_sync import score_multicontext_asd_and_sync
-from avtse_curator.visual.cropper import extract_stabilized_visual_track
+from avtse_curator.visual.cropper import extract_stabilized_visual_track, occlusion_arrays_to_events
 from avtse_curator.visual.face_tracker import MultiFaceDetector, track_target_and_competitors
 
 
@@ -146,46 +149,46 @@ class MultiCorpusAVTSECurator:
             target_voiceprint=target_vp,
         )
 
-        # 7. Extract longest contiguous STATE_A_CLEAN span & evaluate 5-Stage Gates strictly on that span!
-        clean_f0, clean_f1 = fsm_res.best_clean_span
-        best_span_frames = clean_f1 - clean_f0
-        total_clean_a_frames = int(np.sum(fsm_res.frame_states == STATE_A_CLEAN))
-        min_face_r = float(self.cfg.get("visual.min_valid_face_ratio", 0.85))
-
-        if best_span_frames >= 30:
+        # 7. Cut-free multi-phrase + post-lock STATE_C_OCCLUDED boundary extraction & True-Defect Gates
+        seg = extract_best_cutfree_clean_segment(
+            fsm_res.frame_states,
+            m_vis=vis_track.target_present,
+            p_vad=p_vad_25hz,
+            p_ovl=p_ovl_25hz,
+            s_sv=s_sv_25hz,
+            cut_before_frame=tracked.cut_before_frame,
+            fallback_min_sv=fsm_res.min_clean_sliding_sv,
+        )
+        clean_f0, clean_f1 = seg.start_frame, seg.end_frame
+        best_span_frames = seg.span_frames
+        total_clean_a_frames = int(np.sum(np.isin(fsm_res.frame_states, [STATE_A_CLEAN, STATE_C_OCCLUDED])))
+        if seg.is_valid and best_span_frames >= 30:
             eval_audio = clip.audio_16k[clean_f0 * spf : clean_f1 * spf]
-            eval_mask = np.ones(best_span_frames, dtype=bool)
-            ovl_ratio = float(np.mean(p_ovl_25hz[clean_f0:clean_f1] >= 0.25))
-            span_face_ratio = float(np.mean(tracked.target_present[clean_f0:clean_f1]))
+            eval_mask = np.isin(fsm_res.frame_states[clean_f0:clean_f1], [STATE_A_CLEAN, STATE_C_OCCLUDED])
+            act_v = p_vad_25hz[clean_f0:clean_f1] >= 0.45
+            ovl_ratio = float(np.sum(act_v & (p_ovl_25hz[clean_f0:clean_f1] >= 0.38)) / max(1, int(np.sum(act_v))))
+            ef0, ef1 = clean_f0, clean_f1
         else:
             eval_audio = clip.audio_16k
-            eval_mask = fsm_res.frame_states == STATE_A_CLEAN
-            ovl_ratio = float(np.mean(p_ovl_25hz >= 0.25))
-            span_face_ratio = tracked.valid_face_ratio
+            eval_mask = np.isin(fsm_res.frame_states, [STATE_A_CLEAN, STATE_C_OCCLUDED])
+            act_v = p_vad_25hz >= 0.45
+            ovl_ratio = float(np.sum(act_v & (p_ovl_25hz >= 0.38)) / max(1, int(np.sum(act_v))))
+            ef0, ef1 = 0, T
 
         br_snr, br_c50, br_ok = self.brouhaha.score_clip(eval_audio)
         dns_scores = self.dnsmos.score_clip(eval_audio)
-
-        decision, curated_span_audio = evaluate_five_stage_clean_gates(
-            eval_audio,
-            speech_mask_25hz=eval_mask,
-            overlap_ratio=ovl_ratio,
-            min_sliding_sv_cos=fsm_res.min_clean_sliding_sv,
-            brouhaha_snr_db=br_snr if br_ok else None,
-            brouhaha_c50_db=br_c50 if br_ok else None,
-            dnsmos=dns_scores,
-            gates_cfg=self.cfg.get("quality_gates", {}),
-            sv_embedder=self.sv_model,
+        v_metrics = compute_visual_span_gate_metrics(
+            tracked=tracked, asd_sync=asd_sync, p_ovl_25hz=p_ovl_25hz,
+            start_frame=ef0, end_frame=ef1, anchor_provided=(anchor_xy_norm is not None), seg_result=seg,
         )
-
-        if decision.tier in ("TIER_GOLD", "TIER_SILVER"):
-            if best_span_frames < 30:
-                decision.tier = "REJECTED"
-                decision.reject_reasons.append(f"contiguous_state_a_clean_frames<30({best_span_frames})")
-            elif span_face_ratio < min_face_r:
-                decision.tier = "REJECTED"
-                decision.reject_reasons.append(f"face_ratio<{min_face_r}({span_face_ratio:.3f})")
-
+        decision, curated_span_audio = evaluate_five_stage_clean_gates(
+            eval_audio, speech_mask_25hz=eval_mask, overlap_ratio=ovl_ratio,
+            min_sliding_sv_cos=seg.min_clean_sliding_sv,
+            brouhaha_snr_db=br_snr if br_ok else None, brouhaha_c50_db=br_c50 if br_ok else None,
+            dnsmos=dns_scores, gates_cfg=self.cfg.get("quality_gates", {}),
+            sv_embedder=self.sv_model, visual_metrics=v_metrics,
+            raw_vad_mask_25hz=act_v,
+        )
         neg_mask = np.isin(
             fsm_res.frame_states,
             [STATE_B_STATIC, STATE_B_HARD_STILL, STATE_B_HARD_MOTION],
@@ -213,6 +216,11 @@ class MultiCorpusAVTSECurator:
                     full_frame_states=fsm_res.frame_states,
                     target_present=vis_track.target_present[clean_f0:clean_f1],
                     mar_curve=vis_track.mar_curve[clean_f0:clean_f1],
+                    occlusion_type_25hz=vis_track.occlusion_type_25hz[clean_f0:clean_f1],
+                    occlusion_severity_25hz=vis_track.occlusion_severity_25hz[clean_f0:clean_f1],
+                    brouhaha_c50_db=np.array(np.nan if decision.brouhaha_c50_db is None else decision.brouhaha_c50_db, dtype=np.float32),
+                    brouhaha_snr_db=np.array(np.nan if decision.brouhaha_snr_db is None else decision.brouhaha_snr_db, dtype=np.float32),
+                    clean_tier=np.array(decision.tier),
                     voiceprint=target_vp,
                 )
                 asset_rel_path = str(npz_p.name)
@@ -242,6 +250,13 @@ class MultiCorpusAVTSECurator:
             "clean_span_start_frame": int(clean_f0),
             "clean_span_end_frame": int(clean_f1),
             "clean_span_sec": round(best_span_frames / 25.0, 3),
+            "active_speech_sec": decision.active_speech_sec,
+            "occluded_speech_sec": round(seg.occluded_speech_frames / 25.0, 3),
+            "num_merged_phrases": seg.num_merged_phrases,
+            "num_clip_cuts": seg.num_clip_cuts,
+            "global_av_lag_frames": decision.global_av_lag_frames,
+            "failed_stage": decision.failed_stage,
+            "occlusion_events_json": json.dumps([e.to_dict() for e in occlusion_arrays_to_events(vis_track.occlusion_type_25hz[clean_f0:clean_f1], vis_track.occlusion_severity_25hz[clean_f0:clean_f1])], ensure_ascii=False),
             "anchor_found": anchor_xy_norm is not None,
             "anchor_norm_dist": tracked.anchor_norm_dist,
             "face_detector_backend": self.face_detector.backend,
@@ -279,6 +294,33 @@ class MultiCorpusAVTSECurator:
 AVSpeechCuratorEngine = MultiCorpusAVTSECurator
 
 
+def get_engine_git_commit_info(repo_root: Path | None = None) -> tuple[str, bool]:
+    """Return `(engine_commit_hash, engine_git_dirty)` for `avtse-data-engine` reproducibility."""
+    root = repo_root or Path(__file__).resolve().parents[3]
+    try:
+        sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=5,
+        ).stdout.strip()
+        dirty = bool(
+            subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=root,
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=5,
+            ).stdout.strip()
+        )
+        return (sha if sha else "unknown", dirty)
+    except (subprocess.SubprocessError, OSError):
+        return ("unknown", False)
+
+
 def run_adapter_curation(
     cfg: CuratorConfig,
     adapter: BaseCorpusAdapter,
@@ -296,9 +338,13 @@ def run_adapter_curation(
     done_path = out_p / f"{shard_label}.done.json"
     parquet_path = out_p / f"{shard_label}.curated.parquet"
 
+    cur_version = str(cfg.get("pipeline.version", "2.1.0"))
     if skip_if_done and done_path.is_file() and parquet_path.is_file():
         prev = json.loads(done_path.read_text(encoding="utf-8"))
-        if prev.get("parquet_sha256") == hashlib.sha256(parquet_path.read_bytes()).hexdigest():
+        if (
+            prev.get("pipeline_version") == cur_version
+            and prev.get("parquet_sha256") == hashlib.sha256(parquet_path.read_bytes()).hexdigest()
+        ):
             return prev
 
     t_start = time.perf_counter()
@@ -341,8 +387,11 @@ def run_adapter_curation(
     grp_counts = Counter(r["group_id"] for r in rows)
     multi_clip_groups = sum(1 for _, c in grp_counts.items() if c >= 2)
 
+    engine_sha, engine_dirty = get_engine_git_commit_info()
     summary = {
-        "pipeline_version": cfg.get("pipeline.version", "1.0.0"),
+        "pipeline_version": cur_version,
+        "engine_commit_hash": engine_sha,
+        "engine_git_dirty": engine_dirty,
         "corpus": adapter.corpus_name,
         "shard_label": shard_label,
         "attempted_clips": len(items),

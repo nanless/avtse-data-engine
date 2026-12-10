@@ -52,6 +52,12 @@ class TrackedClipFaces:
     target_prototype: np.ndarray = field(default_factory=lambda: np.zeros(128, dtype=np.float32))
     anchor_matched_frame: int = -1
     anchor_norm_dist: float = 1.0
+    cut_before_frame: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
+    cut_report: Any = None
+
+    def __post_init__(self) -> None:
+        if self.num_frames > 0 and len(self.cut_before_frame) != self.num_frames:
+            self.cut_before_frame = np.zeros(self.num_frames, dtype=bool)
 
     @property
     def valid_face_ratio(self) -> float:
@@ -441,6 +447,7 @@ def track_target_and_competitors(
     if valid_embs:
         proto = _l2_norm(np.mean(np.stack(valid_embs, axis=0), axis=0))
 
+    cut_rep = detect_visual_cuts_and_jumps(frames_rgb, target_present, target_dets)
     return TrackedClipFaces(
         num_frames=T,
         frame_height=H,
@@ -451,4 +458,81 @@ def track_target_and_competitors(
         target_prototype=proto,
         anchor_matched_frame=anchor_frame,
         anchor_norm_dist=anchor_dist,
+        cut_before_frame=cut_rep.cut_before_frame,
+        cut_report=cut_rep,
     )
+
+
+@dataclass
+class VisualCutJumpReport:
+    cut_before_frame: np.ndarray
+    global_luma_color_mad: np.ndarray
+    global_hist_bhatt: np.ndarray
+    bbox_iou_prev: np.ndarray
+    norm_center_jump: np.ndarray
+    area_scale_ratio: np.ndarray
+    emb_step_cos: np.ndarray
+    cut_frames: list[int]
+    shot_spans: list[tuple[int, int]]
+
+
+def detect_visual_cuts_and_jumps(
+    frames_rgb: np.ndarray,
+    target_present: np.ndarray,
+    target_detections: Sequence[FaceDetection | None],
+) -> VisualCutJumpReport:
+    T = int(len(target_present))
+    cut_m = np.zeros(T, dtype=bool)
+    mad_a, bh_a = np.zeros(T, dtype=np.float32), np.zeros(T, dtype=np.float32)
+    iou_a, cj_a = np.ones(T, dtype=np.float32), np.zeros(T, dtype=np.float32)
+    sr_a, ec_a = np.ones(T, dtype=np.float32), np.ones(T, dtype=np.float32)
+    if T <= 1:
+        return VisualCutJumpReport(cut_m, mad_a, bh_a, iou_a, cj_a, sr_a, ec_a, [], [(0, T)] if T == 1 else [])
+    if frames_rgb.ndim == 4 and frames_rgb.shape[0] == T and frames_rgb.shape[1] > 0 and frames_rgb.shape[2] > 0:
+        yc = np.empty((T, 64, 64, 3), dtype=np.uint8)
+        for t in range(T):
+            yc[t] = cv2.cvtColor(cv2.resize(frames_rgb[t], (64, 64), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2YCrCb)
+        df = np.abs(yc[1:].astype(np.float32) - yc[:-1].astype(np.float32)) / 255.0
+        mad_a[1:] = np.mean(0.50 * df[..., 0] + 0.25 * df[..., 1] + 0.25 * df[..., 2], axis=(1, 2)).astype(np.float32)
+        b16 = yc >> 4
+        hists = np.zeros((T, 3, 16), dtype=np.float32)
+        for c in range(3):
+            fc = b16[:, :, :, c].reshape(T, -1)
+            for b in range(16):
+                hists[:, c, b] = np.mean(fc == b, axis=1)
+        bc = np.sum(np.sqrt(np.maximum(hists[1:] * hists[:-1], 0.0)), axis=2)
+        bh_a[1:] = np.max(np.sqrt(np.maximum(0.0, 1.0 - np.minimum(1.0, bc))), axis=1).astype(np.float32)
+    pres = np.asarray(target_present, dtype=bool)
+    last_t = 0 if (pres[0] and target_detections[0] is not None) else -1
+    for t in range(1, T):
+        g_cut = bool(bh_a[t] >= 0.42 or mad_a[t] >= 0.20 or (mad_a[t] >= 0.12 and bh_a[t] >= 0.22))
+        b_jump, e_drop = False, False
+        dc = target_detections[t] if pres[t] else None
+        if dc is not None:
+            if last_t >= 0 and target_detections[last_t] is not None:
+                dp = target_detections[last_t]
+                assert dp is not None
+                gap = t - last_t - 1
+                ap, ac = max(dp.area, 1.0), max(dc.area, 1.0)
+                fsize = max((ap * ac) ** 0.25, 1.0)
+                dxy = math.hypot(dc.center_xy[0] - dp.center_xy[0], dc.center_xy[1] - dp.center_xy[1]) / fsize
+                srat = max(ac / ap, ap / ac)
+                iou = bbox_iou(dp.bbox_xyxy, dc.bbox_xyxy)
+                cs = float(np.dot(dp.embedding, dc.embedding)) if dp.embedding.shape == dc.embedding.shape else 1.0
+                iou_a[t], cj_a[t], sr_a[t], ec_a[t] = float(iou), float(dxy), float(srat), float(cs)
+                if gap == 0:
+                    b_jump = bool(dxy > 0.35 or srat > 1.55 or (iou < 0.30 and dxy > 0.22))
+                    e_drop = bool(cs < 0.52 or (cs < 0.68 and (dxy > 0.18 or srat > 1.30 or mad_a[t] > 0.08)))
+                elif gap <= 3:
+                    al = math.sqrt(gap + 1.0)
+                    b_jump = bool(dxy > 0.35 * al or srat > 1.55 * (1.08**gap))
+                    e_drop = bool(cs < 0.52 or (cs < 0.68 and dxy > 0.22 * al))
+                else:
+                    b_jump = bool(dxy > 0.45 or srat > 1.65)
+                    e_drop = bool(cs < 0.68)
+            last_t = t
+        cut_m[t] = bool(g_cut or b_jump or e_drop)
+    cut_m[0] = False
+    c_fr = [int(i) for i in np.flatnonzero(cut_m)]
+    bnds = [0, *c_fr, T]
+    return VisualCutJumpReport(cut_m, mad_a, bh_a, iou_a, cj_a, sr_a, ec_a, c_fr, [(bnds[i], bnds[i + 1]) for i in range(len(bnds) - 1)])

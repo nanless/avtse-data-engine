@@ -1,6 +1,6 @@
 """Long-Form Audio-Visual Target Speaker Extraction (AV-TSE) Data Curation & Mixing Engine."""
 
-__version__ = "1.0.0"
+__version__ = "2.1.0"
 __author__ = "nanless"
 
 from avtse_curator.config import CuratorConfig, load_config
