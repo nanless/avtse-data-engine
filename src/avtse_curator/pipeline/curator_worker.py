@@ -429,7 +429,7 @@ def run_volume_curation(
         cfg.get("paths.tos_conformed_root"),
         cfg.get("paths.avspeech_annotations_dir"),
         volume_label=volume_label,
-        shm_dir=cfg.get("paths.shm_staging_dir", "/dev/shm/avtse_engine_work"),
+        shm_dir=cfg.get("paths.shm_staging_dir", "/root/group-shared/voiceprint/work/avtse_engine_staging"),
         min_shm_free_mb=int(cfg.get("paths.min_shm_free_mb", 2048)),
     )
     return run_adapter_curation(
@@ -453,7 +453,7 @@ def build_corpus_adapter(
     volume_label: str = "test-00-07",
 ) -> BaseCorpusAdapter:
     """Factory creating the right `BaseCorpusAdapter` for AVSpeech, VoxCeleb2, CANDOR, or JSONL."""
-    shm_d = cfg.get("paths.shm_staging_dir", "/dev/shm/avtse_engine_work")
+    shm_d = cfg.get("paths.shm_staging_dir", "/root/group-shared/voiceprint/work/avtse_engine_staging")
     if corpus_type == "avspeech_conformed":
         return AVSpeechConformedAdapter(
             source_path or cfg.get("paths.tos_conformed_root"),

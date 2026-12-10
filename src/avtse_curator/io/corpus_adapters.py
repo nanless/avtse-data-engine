@@ -4,7 +4,7 @@ Unifies heterogeneous audio-visual corpora under a single zero-drift `25fps / 16
 samples`) streaming contract while keeping all raw datasets 100% read-only:
 
   1. `avspeech_conformed` : Byte-offset `os.pread` streaming from uncompressed cold-storage `.tar`
-                            volumes into `/dev/shm` + `(face_x, face_y)` CSV anchor binding.
+                            volumes into project staging storage + `(face_x, face_y)` CSV anchor binding.
   2. `directory_tree`     : General adapter for **VoxCeleb2 / VoxBlink2 / LRS2 / LRS3 / MuAViC /
                             Mandarin-AVSR / Chinese-Lips / WildVSR** directory hierarchies.
   3. `longform_dialog`    : Continuous long-form (`30s–60min+`) multi-party video adapter for
@@ -107,7 +107,7 @@ def decode_local_video_25fps_16k(
     group_id: str | None = None,
     window_start_sec: float = 0.0,
     window_end_sec: float | None = None,
-    shm_dir: str | Path = "/dev/shm/avtse_engine_work",
+    shm_dir: str | Path = "/root/group-shared/voiceprint/work/avtse_engine_staging",
 ) -> DecodedAVClip:
     """Universal zero-drift 25fps/16kHz decoder for any local video (+ optional separate audio) file."""
     vp = Path(video_path)
@@ -190,7 +190,7 @@ class BaseCorpusAdapter:
 
 
 class AVSpeechConformedAdapter(BaseCorpusAdapter):
-    """Adapter for cold-storage `conformed` tar volumes with byte-offset `/dev/shm` streaming."""
+    """Adapter for cold-storage `conformed` tar volumes with byte-offset project staging storage streaming."""
 
     corpus_name = "avspeech"
 
@@ -200,7 +200,7 @@ class AVSpeechConformedAdapter(BaseCorpusAdapter):
         annotations_dir: str | Path,
         *,
         volume_label: str,
-        shm_dir: str | Path = "/dev/shm/avtse_engine_work",
+        shm_dir: str | Path = "/root/group-shared/voiceprint/work/avtse_engine_staging",
         min_shm_free_mb: int = 2048,
     ) -> None:
         self.snapshot = ConformedColdSnapshot(tos_root)
@@ -265,7 +265,7 @@ class DirectoryVideoCorpusAdapter(BaseCorpusAdapter):
         root_dir: str | Path,
         *,
         corpus_name: str = "voxceleb2",
-        shm_dir: str | Path = "/dev/shm/avtse_engine_work",
+        shm_dir: str | Path = "/root/group-shared/voiceprint/work/avtse_engine_staging",
         speaker_depth: int = 1,
     ) -> None:
         self.root_dir = Path(root_dir)
@@ -326,7 +326,7 @@ class LongFormDialogCorpusAdapter(BaseCorpusAdapter):
         corpus_name: str = "candor",
         window_sec: float = 15.0,
         hop_sec: float = 15.0,
-        shm_dir: str | Path = "/dev/shm/avtse_engine_work",
+        shm_dir: str | Path = "/root/group-shared/voiceprint/work/avtse_engine_staging",
     ) -> None:
         self.root_dir = Path(root_dir)
         if not self.root_dir.is_dir():
@@ -413,7 +413,7 @@ class JSONLManifestCorpusAdapter(BaseCorpusAdapter):
         manifest_jsonl: str | Path,
         *,
         corpus_name: str = "custom",
-        shm_dir: str | Path = "/dev/shm/avtse_engine_work",
+        shm_dir: str | Path = "/root/group-shared/voiceprint/work/avtse_engine_staging",
     ) -> None:
         self.manifest_path = Path(manifest_jsonl)
         if not self.manifest_path.is_file():

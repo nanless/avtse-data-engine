@@ -19,7 +19,7 @@
 
 - **自然混响完全接受，严禁仅因混响/房间反射拒收或篡改波形**：目标语音真值不必须是消声室干声，带自然房间混响的目标语音更贴近真实评测条件；`quality_gates.py` 不再因 `brouhaha_c50_db` 或受混响影响的 `DNSMOS` 拒收样本，且彻底废除谱掩码波形修改（`used_phase_mask_purifier=False`）。在线混音内置 **防双重混响门（`natural_reverb_c50_guard_db = 15.0 dB`）**，对原片已带自然混响的样本自动跳过合成 RIR 二次卷积。
 - **目标锁定后唇部遮挡三路径构造（`full_occlusion` / `half_occlusion` / `turn_away` / `visual_dropout`）**：覆盖真实遮挡挖掘（`real_curated`）、合成物理遮挡物（`synthetic_occluder`，全遮挡保留上半脸眼部区以区分黑屏与物理遮挡）及视觉流中断（`visual_dropout`），并按锁定后 `0–2s`、`2–5s`、`>5s` 分层扩充。
-- **版本与引擎 Commit Hash 强溯源 + 100% 实测留存率入档**：`<shard>.done.json` 强制写入 `pipeline_version: "2.1.0"`、`engine_commit_hash` 与 `engine_git_dirty`；冷存储真实 `AVSpeech` 历次实测留存率（`v1.0.0` 初版 `0/600 = 0.00%`、`v1.0.0-patched` `205/1000 = 20.50%`、`v2.0.0` 300 条全量审计 `79/300 = 26.33%`、`v2.1.0` commit `45ce1e4` 复核集 `12/30 = 40.00%`）及逐级拒绝分布详见 [`docs/06_V2_ROOT_CAUSE_FIXES_OCCLUSION_AND_RETENTION_AUDIT.md`](docs/06_V2_ROOT_CAUSE_FIXES_OCCLUSION_AND_RETENTION_AUDIT.md)。
+- **版本与引擎 Commit Hash 强溯源 + 100% 实测留存率入档**：`<shard>.done.json` 强制写入 `pipeline_version: "2.1.0"`、`engine_commit_hash` 与 `engine_git_dirty`；冷存储真实 `AVSpeech` 历次实测留存率（`v1.0.0` 初版 `0/600 = 0.00%`、`v1.0.0-patched` `205/1000 = 20.50%` [`train 153/750=20.40%, test 52/250=20.80%`]、`v2.0.0` 300 条全量审计 `79/300 = 26.33%`、`v2.1.0` 30 条小样本冒烟复核 `12/30 = 40.00%` [小样本统计意义有限]）及逐级拒绝分布详见 [`docs/06_V2_ROOT_CAUSE_FIXES_OCCLUSION_AND_RETENTION_AUDIT.md`](docs/06_V2_ROOT_CAUSE_FIXES_OCCLUSION_AND_RETENTION_AUDIT.md)。
 
 ## 目录（Table of Contents）
 
@@ -56,7 +56,7 @@
 │                     PART A: OFFLINE MULTI-CORPUS GPU CURATION ENGINE                     │
 │                                                                                          │
 │  [Read-Only Media Sources]                                                               │
-│   ├── AVSpeech conformed (161 .tar vols, 2.01M pairs) ─► os.pread() ─► /dev/shm staging  │
+│   ├── AVSpeech conformed (161 .tar vols, 2.01M pairs) ─► os.pread() ─► project staging   │
 │   ├── VoxCeleb2 / VoxBlink2 / LRS3 / MuAViC           ─► DirectoryVideoCorpusAdapter     │
 │   └── CANDOR / RoomReader / UniTalk / Real-World-AVSE ─► LongFormDialog / JSONL Adapter  │
 │                                │                                                         │
@@ -176,7 +176,7 @@ $$\mathcal{L}_{\text{silent}} = 10\log_{10}\!\left(\frac{\|M_s \odot \hat{y}\|^2
 | :--- | :--- |
 | `src/avtse_curator/config.py` | 分层 YAML 配置合并、`AVTSE_*` 环境变量覆盖与 `CuratorConfig.validate()` 物理/超参不变量启动校验。 |
 | `src/avtse_curator/cli.py` | 暴露 5 个标准化命令行入口（`avtse-download-models`、`avtse-inspect-corpora`、`avtse-pilot-audit`、`avtse-curate-corpus`、`avtse-verify-e2e`），支持 `--resume` 断点续跑。 |
-| `src/avtse_curator/io/tos_conformed.py` | 解析 `.members.jsonl.gz` 偏移索引，通过 `os.pread()` 免解压直读冷库 `.tar` 进 `/dev/shm`，完成 SHA-256 校验与 `25fps / 16kHz` 起始偏移对齐解码。 |
+| `src/avtse_curator/io/tos_conformed.py` | 解析 `.members.jsonl.gz` 偏移索引，通过 `os.pread()` 免解压直读冷库 `.tar` 至项目持久工作目录 `shm_staging_dir`，完成 SHA-256 校验与 `25fps / 16kHz` 起始偏移对齐解码。 |
 | `src/avtse_curator/io/avspeech_meta.py` | C 层前缀切片加速（`<0.3s` 扫完 262 万行 CSV）的官方 `(face_x, face_y)` 锚点索引、越界坐标清洗与同母视频多切片聚类。 |
 | `src/avtse_curator/io/corpus_adapters.py` | 统一跨数据集适配器协议：覆盖 `AVSpeechConformedAdapter`、`DirectoryVideoCorpusAdapter`、`JSONLManifestCorpusAdapter`、`LongFormDialogCorpusAdapter`（自动关键帧 seek 滑窗切分）与 HSV 直方图硬切镜头检测。 |
 | `src/avtse_curator/io/companion_corpora.py` | 免解包盘点 `/aispeech-cfs` 冷库辅助多模态语料（`CANDOR`、`RoomReader`、`UniTalk-ASD`、`Real-World-AVSE`、`AudioSet-Strong` 等）。 |
@@ -220,8 +220,8 @@ $$\mathcal{L}_{\text{silent}} = 10\log_{10}\!\left(\frac{\|M_s \odot \hat{y}\|^2
 | `paths.tos_conformed_root` | 只读冷库 `AVSpeech conformed` 161 卷 `.tar` 与 `.members.jsonl.gz` 根目录。 |
 | `paths.avspeech_annotations_dir` | 官方 `avspeech_train.csv`（262 万行）与 `avspeech_test.csv` 所在目录。 |
 | `paths.companion_multimodal_root` | `CANDOR`、`RoomReader`、`UniTalk-ASD`、`Real-World-AVSE`、`AudioSet-Strong` 所在多模态冷库根目录。 |
-| `paths.shm_staging_dir` | `/dev/shm` 内存盘流式解码工作区（避免写满根分区 `/` overlay）。 |
-| `paths.min_shm_free_mb` | 启动前 `/dev/shm` 最低剩余空间阈值（默认 `4096 MB`）。 |
+| `paths.shm_staging_dir` | 项目流式解码暂存工作区（默认 `/root/group-shared/voiceprint/work/avtse_engine_staging`，严禁使用内存盘或系统临时盘）。 |
+| `paths.min_shm_free_mb` | 启动前 `shm_staging_dir` 所在磁盘最低剩余空间阈值（默认 `4096 MB`）。 |
 | `paths.output_root` | 提纯产出的 Zstd Parquet、`.done.json` 与 `assets/` 存储根目录。 |
 | `models.nemotron3_diar_onnx` | NVIDIA `Nemotron-3` 10ms 8 说话人分离/重叠检测 ONNX 模型路径。 |
 | `models.redimnet2_plus_onnx` | `ReDimNet2-Plus` FP32 192 维动态长度声纹编码器 ONNX 路径。 |
@@ -307,7 +307,8 @@ avtse-download-models --config configs/dev_a800_2gpus.yaml
 
 ```bash
 # 1) AVSpeech 冷库 conformed 免解压直读（支持 --resume 断点幂等续跑）
-export TMPDIR=/dev/shm
+mkdir -p /root/group-shared/voiceprint/work/avtse_engine_tmp
+export TMPDIR=/root/group-shared/voiceprint/work/avtse_engine_tmp
 avtse-curate-corpus \
   --config configs/dev_a800_2gpus.yaml \
   --corpus-type avspeech_conformed \
@@ -316,7 +317,7 @@ avtse-curate-corpus \
   --device-id 0 \
   --save-assets \
   --resume \
-  --out-dir /root/group-shared/voiceprint/data/multimodal/multimodal/audio-visual/derived/avtse_curated_v1/avspeech
+  --out-dir /root/group-shared/voiceprint/data/multimodal/multimodal/audio-visual/derived/avtse_curated_v2/avspeech
 
 # 2) VoxCeleb2 / VoxBlink2 / LRS3 目录树模式
 avtse-curate-corpus \
@@ -408,12 +409,13 @@ for batch in loader:
 
 ## 9. 双 A800 服务器（`dev_a800_2gpus`）测试、性能与实测基准
 
-在 `dev_a800_2gpus`（2× NVIDIA A800-SXM4-80GB, 128 核 Xeon 8336C, 463 GiB RAM）上运行全量测试（注意务必设置 `TMPDIR=/dev/shm` 以保护仅 2.1 GiB 剩余空间的根分区 `/` overlay）：
+在 `dev_a800_2gpus`（2× NVIDIA A800-SXM4-80GB, 128 核 Xeon 8336C, 463 GiB RAM）上运行全量 `57` 项回归测试（所有临时目录与 `--basetemp` 严格置于仓库或 `/root/group-shared/` 项目目录内）：
 
 ```bash
-export TMPDIR=/dev/shm
+mkdir -p /root/code/github_repos/avtse-data-engine/.tmp
+export TMPDIR=/root/code/github_repos/avtse-data-engine/.tmp
 ruff check src tests scripts
-pytest --basetemp=/dev/shm/pytest_de -v
+pytest --basetemp=/root/code/github_repos/avtse-data-engine/.pytest_tmp -v
 ```
 
 关键工程优化实测收益：
@@ -473,8 +475,8 @@ pytest --basetemp=/dev/shm/pytest_de -v
 **Q14：对于 `CANDOR` 或 `RoomReader` 这种单文件长达 30~60 分钟的对话录像，直接解码会爆内存吗？**
 答：不会。使用 `--corpus-type longform_dialog`（`LongFormDialogCorpusAdapter`）时，适配器先只读探测容器时长生成重叠滑窗元数据项（默认 `15s` 窗、`12s` 步长），解码时利用 PyAV 关键帧 `container.seek()` 与 `soundfile` 采样区间直读，内存占用恒定在百兆级。
 
-**Q15：为什么在 `dev_a800_2gpus` 上跑任务必须加 `export TMPDIR=/dev/shm`？**
-答：因为 `dev_a800_2gpus` 容器根分区 `/` overlay 仅剩约 `2.1 GiB` 可用空间，而 `/dev/shm` 内存盘拥有 `26+ GiB` 高速空间，`/root`（`fs_vepfs`）拥有 `7.0 TiB` 空间。将 `TMPDIR` 与 `shm_staging_dir` 指向 `/dev/shm`、输出产物指向 `/root/group-shared/...` 可保证高吞吐且永不撑爆根分区。
+**Q15：在 `dev_a800_2gpus` 上运行大规模提纯与测试时，`TMPDIR` 与 `shm_staging_dir` 应如何配置？**
+答：所有工作暂存区、审计报告与测试临时目录必须置于仓库目录或 `/root/group-shared/` 持久共享盘内（默认 `paths.shm_staging_dir: "/root/group-shared/voiceprint/work/avtse_engine_staging"`，测试使用 `--basetemp=/root/code/github_repos/avtse-data-engine/.pytest_tmp`），严禁将工作目录或产物写入系统临时盘或内存盘。
 
 **Q16：多卡跑大规模分卷提纯时中途断电或手动停止，重跑会浪费已跑完的 GPU 工时吗？**
 答：不会。加上 `--resume` 参数后，执行器会先校验目标分卷的 `<shard>.done.json` 完整性回执与原子重命名后的 `<shard>.curated.parquet`，已完结分卷毫秒级跳过，未完结的 `.parquet.tmp` 自动清理重算，100% 幂等安全。

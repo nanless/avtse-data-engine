@@ -43,11 +43,15 @@ def extract_avhubert_lip_from_112(
         raise ValueError(f"std must be > 0, got {std}")
     unbatched = target_video_rgb.ndim == 4
     vid = target_video_rgb.unsqueeze(0) if unbatched else target_video_rgb
-    if vid.ndim != 5 or vid.shape[2] != 3:
+    if vid.ndim != 5 or int(vid.shape[2]) != 3:
         raise ValueError(f"Expected (B, T, 3, H, W) or (T, 3, H, W), got shape {tuple(target_video_rgb.shape)}")
 
-    B, T, C, H, W = vid.shape
-    if T == 0:
+    B = vid.shape[0]
+    T = vid.shape[1]
+    C = int(vid.shape[2])
+    H = int(vid.shape[3])
+    W = int(vid.shape[4])
+    if (not torch.jit.is_tracing()) and int(T) == 0:
         empty = vid.new_zeros((B, 1, 0, out_size, out_size))
         return empty.squeeze(0) if unbatched else empty
 
@@ -88,10 +92,13 @@ def split_face_and_avhubert_lip(
         avhubert_lip_5d: `(B, 1, T, 88, 88)` float32 normalized for pretrained `AV-HuBERT` lip stream.
         mouth_vis_prior: `(B, T)` float32 in `[0, 1]` estimating per-frame unoccluded mouth visibility.
     """
-    if target_video_rgb.ndim != 5 or target_video_rgb.shape[2] != 3:
+    if target_video_rgb.ndim != 5 or int(target_video_rgb.shape[2]) != 3:
         raise ValueError(f"Expected 5D (B, T, 3, H, W) tensor, got {tuple(target_video_rgb.shape)}")
-    B, T, _, H, W = target_video_rgb.shape
-    if T == 0:
+    B = target_video_rgb.shape[0]
+    T = target_video_rgb.shape[1]
+    H = int(target_video_rgb.shape[3])
+    W = int(target_video_rgb.shape[4])
+    if (not torch.jit.is_tracing()) and int(T) == 0:
         return (
             target_video_rgb.permute(0, 2, 1, 3, 4).contiguous(),
             target_video_rgb.new_zeros((B, 1, 0, 88, 88)),

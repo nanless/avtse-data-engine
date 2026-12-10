@@ -1,0 +1,146 @@
+{
+  "known_good_bad_probes": {
+    "good_raw_sample0": {
+      "clip_key": "train/shard_00/--Hll5rhd0c_245.111533-255.555300",
+      "clean_tier": "REJECTED",
+      "clean_span_sec": 0.0,
+      "active_speech_sec": 0.0,
+      "min_sliding_sv_cos": 0.7434,
+      "bgm_enr_db": -27.01,
+      "brouhaha_c50_db": 58.69,
+      "dnsmos_bak": 3.781,
+      "dnsmos_ovrl": 3.143,
+      "global_av_lag_frames": 0,
+      "reject_reasons_json": "[\"silent_or_short_speech\", \"static_lip_voiceover\", \"av_desync\"]"
+    },
+    "good_rt60_0p60s_reverb": {
+      "clean_tier": "REJECTED",
+      "clean_span_sec": 0.0,
+      "brouhaha_c50_db": 2.93,
+      "dnsmos_bak": 1.262,
+      "dnsmos_ovrl": 1.169,
+      "reject_reasons_json": "[\"silent_or_short_speech\", \"static_lip_voiceover\", \"av_desync\", \"speaker_switch\"]"
+    },
+    "good_post_lock_turn_away": {
+      "clean_tier": "REJECTED",
+      "clean_span_sec": 0.96,
+      "occluded_speech_sec": 0.0,
+      "occlusion_events_json": "[{\"occlusion_type\": \"half_occlusion\", \"occlusion_source\": \"real_curated\", \"start_frame\": 0, \"end_frame\": 24, \"start_sec\": 0.0, \"end_sec\": 0.96, \"duration_sec\": 0.96, \"severity\": 0.52}]",
+      "reject_reasons_json": "[\"cut_error\", \"low_face_presence\", \"av_desync\"]"
+    },
+    "bad_av_desync_360ms": {
+      "clean_tier": "REJECTED",
+      "global_av_lag_frames": -15,
+      "failed_stage": "stage1_signal",
+      "reject_reasons_json": "[\"silent_or_short_speech\", \"static_lip_voiceover\", \"av_desync\"]"
+    },
+    "bad_static_lip_voiceover": {
+      "clean_tier": "REJECTED",
+      "failed_stage": "stage1_signal",
+      "reject_reasons_json": "[\"silent_or_short_speech\", \"static_lip_voiceover\", \"av_desync\"]"
+    },
+    "bad_fractured_jump_cuts": {
+      "clean_tier": "REJECTED",
+      "num_clip_cuts": 6,
+      "failed_stage": "stage2_visual",
+      "reject_reasons_json": "[\"cut_error\", \"silent_or_short_speech\", \"static_lip_voiceover\", \"av_desync\"]"
+    },
+    "bad_pure_silence": {
+      "clean_tier": "REJECTED",
+      "failed_stage": "stage1_signal",
+      "reject_reasons_json": "[\"silent_or_short_speech\", \"av_desync\", \"speaker_switch\"]"
+    },
+    "bad_2speaker_0db_crosstalk": {
+      "clean_tier": "REJECTED",
+      "overlap_ratio": 0.3227,
+      "min_sliding_sv_cos": 0.2866,
+      "failed_stage": "stage1_signal",
+      "reject_reasons_json": "[\"silent_or_short_speech\", \"static_lip_voiceover\", \"av_desync\", \"crosstalk_overlap\", \"speaker_switch\"]"
+    }
+  },
+  "real_shard_audits": [
+    {
+      "label": "avspeech_train-00-01_n200",
+      "attempted": 200,
+      "tier_gold": 35,
+      "tier_silver": 11,
+      "admitted_clean": 46,
+      "admitted_retention_pct": 23.0,
+      "rejected": 154,
+      "negative_state_b_clips": 134,
+      "stage_funnel": {
+        "stage1_signal": 128,
+        "ADMITTED": 46,
+        "stage2_visual": 10,
+        "stage3_av_sync": 4,
+        "stage4_purity": 12
+      },
+      "reject_reason_counts": {
+        "av_desync": 144,
+        "silent_or_short_speech": 141,
+        "static_lip_voiceover": 104,
+        "speaker_switch": 52,
+        "cut_error": 10,
+        "boundary_error": 9,
+        "severe_background_interference": 7,
+        "low_face_presence": 5,
+        "crosstalk_overlap": 3,
+        "narrowband_audio": 2
+      },
+      "admitted_low_c50_lt18_count": 2,
+      "admitted_low_c50_lt12_count": 1,
+      "admitted_low_bak_lt3p8_count": 42,
+      "admitted_c50_min_p25_med": [
+        10.72,
+        53.68,
+        58.35
+      ],
+      "real_mined_occlusion_events_in_admitted": {
+        "half_occlusion": 41,
+        "full_occlusion": 7
+      }
+    },
+    {
+      "label": "avspeech_test-00-07_n100",
+      "attempted": 100,
+      "tier_gold": 27,
+      "tier_silver": 6,
+      "admitted_clean": 33,
+      "admitted_retention_pct": 33.0,
+      "rejected": 67,
+      "negative_state_b_clips": 62,
+      "stage_funnel": {
+        "stage1_signal": 56,
+        "ADMITTED": 33,
+        "stage3_av_sync": 1,
+        "stage2_visual": 6,
+        "stage4_purity": 4
+      },
+      "reject_reason_counts": {
+        "av_desync": 62,
+        "silent_or_short_speech": 61,
+        "static_lip_voiceover": 45,
+        "speaker_switch": 28,
+        "cut_error": 5,
+        "crosstalk_overlap": 4,
+        "low_face_presence": 4,
+        "narrowband_audio": 3,
+        "boundary_error": 3,
+        "severe_background_interference": 2,
+        "audio_clipping": 1
+      },
+      "admitted_low_c50_lt18_count": 2,
+      "admitted_low_c50_lt12_count": 0,
+      "admitted_low_bak_lt3p8_count": 32,
+      "admitted_c50_min_p25_med": [
+        14.27,
+        47.73,
+        56.43
+      ],
+      "real_mined_occlusion_events_in_admitted": {
+        "half_occlusion": 26,
+        "turn_away": 2
+      }
+    }
+  ]
+}

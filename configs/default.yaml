@@ -14,7 +14,7 @@ paths:
   tos_conformed_root: "/aispeech-cfs/voiceprint/data/multimodal/_local_overflow_20261118/multimodal/audio-visual/derived/avsr_reproduction/avspeech_scaled_v1/conformed"
   avspeech_annotations_dir: "/root/group-shared/voiceprint/data/multimodal/avspeech/annotations"
   companion_multimodal_root: "/aispeech-cfs/voiceprint/data/multimodal"
-  shm_staging_dir: "/dev/shm/avtse_engine_work"
+  shm_staging_dir: "/root/group-shared/voiceprint/work/avtse_engine_staging"
   min_shm_free_mb: 4096
   output_root: "./outputs/avtse_curated_v2"
 

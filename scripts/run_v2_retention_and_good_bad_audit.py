@@ -131,7 +131,8 @@ def main() -> None:
     with ProcessPoolExecutor(max_workers=2, mp_context=ctx) as ex:
         shard_reports = list(ex.map(_curate_split_worker, tasks))
     report = {"known_good_bad_probes": probes, "real_shard_audits": shard_reports}
-    out_json = Path("/dev/shm/v2_retention_audit_report.json")
+    out_json = Path("/root/group-shared/voiceprint/exp/avtse_data_engine/audits/v2_retention_audit_report.json")
+    out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False))
 

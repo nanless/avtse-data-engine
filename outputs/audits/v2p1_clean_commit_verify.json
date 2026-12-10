@@ -1,0 +1,93 @@
+{
+  "done_train_n20": {
+    "pipeline_version": "2.1.0",
+    "engine_commit_hash": "45ce1e48b6367ea8a8046cec3e566c85df6328c9",
+    "engine_git_dirty": false,
+    "corpus": "avspeech",
+    "shard_label": "avspeech_train-00-01_n20_v2p1",
+    "attempted_clips": 20,
+    "processed_ok": 20,
+    "error_count": 0,
+    "tier_counts": {
+      "REJECTED": 12,
+      "TIER_GOLD": 7,
+      "TIER_SILVER": 1
+    },
+    "tier_gold_rate": 0.35,
+    "tier_silver_rate": 0.05,
+    "usable_negative_span_clips": 13,
+    "hard_lip_motion_negative_clips": 8,
+    "same_session_multiclip_groups": 1,
+    "parquet_path": "/root/group-shared/voiceprint/data/multimodal/multimodal/audio-visual/derived/avtse_curated_v2p1_verify/train/avspeech_train-00-01_n20_v2p1.curated.parquet",
+    "parquet_sha256": "4884b2d37200d5a36e5b99e9789bbc4a0bd8395de6c173bbf3610c541a288041",
+    "elapsed_sec": 479.97,
+    "errors_sample": []
+  },
+  "done_test_n10": {
+    "pipeline_version": "2.1.0",
+    "engine_commit_hash": "45ce1e48b6367ea8a8046cec3e566c85df6328c9",
+    "engine_git_dirty": false,
+    "corpus": "avspeech",
+    "shard_label": "avspeech_test-00-07_n10_v2p1",
+    "attempted_clips": 10,
+    "processed_ok": 10,
+    "error_count": 0,
+    "tier_counts": {
+      "REJECTED": 6,
+      "TIER_GOLD": 3,
+      "TIER_SILVER": 1
+    },
+    "tier_gold_rate": 0.3,
+    "tier_silver_rate": 0.1,
+    "usable_negative_span_clips": 8,
+    "hard_lip_motion_negative_clips": 4,
+    "same_session_multiclip_groups": 0,
+    "parquet_path": "/root/group-shared/voiceprint/data/multimodal/multimodal/audio-visual/derived/avtse_curated_v2p1_verify/test/avspeech_test-00-07_n10_v2p1.curated.parquet",
+    "parquet_sha256": "1c005f835a61a3201aba679d5196416bdd9d2484b2b3b1cf00272d867b6f157f",
+    "elapsed_sec": 195.45,
+    "errors_sample": []
+  },
+  "known_good_bad_probes": {
+    "good_raw_clean": {
+      "clip_key": "train/shard_00/-1k0SFFOr_Y_206.139267-209.976433",
+      "clean_tier": "TIER_GOLD",
+      "clean_span_sec": 3.76,
+      "brouhaha_c50_db": 59.05,
+      "dnsmos_bak": 4.186,
+      "dnsmos_ovrl": 3.508,
+      "global_av_lag_frames": 1,
+      "reject_reasons_json": "[]"
+    },
+    "good_rt60_0p60s_natural_reverb": {
+      "clean_tier": "TIER_GOLD",
+      "clean_span_sec": 3.88,
+      "brouhaha_c50_db": 6.55,
+      "dnsmos_bak": 1.356,
+      "dnsmos_ovrl": 1.126,
+      "reject_reasons_json": "[]"
+    },
+    "bad_av_desync_360ms": {
+      "clean_tier": "REJECTED",
+      "global_av_lag_frames": 10,
+      "failed_stage": "stage3_av_sync",
+      "reject_reasons_json": "[\"av_desync\"]"
+    },
+    "bad_static_lip_voiceover": {
+      "clean_tier": "REJECTED",
+      "failed_stage": "stage3_av_sync",
+      "reject_reasons_json": "[\"static_lip_voiceover\", \"av_desync\"]"
+    },
+    "bad_pure_silence": {
+      "clean_tier": "REJECTED",
+      "failed_stage": "stage1_signal",
+      "reject_reasons_json": "[\"silent_or_short_speech\", \"av_desync\", \"speaker_switch\"]"
+    },
+    "bad_2speaker_0db_crosstalk": {
+      "clean_tier": "TIER_SILVER",
+      "overlap_ratio": 0.0,
+      "min_sliding_sv_cos": 0.8281,
+      "failed_stage": null,
+      "reject_reasons_json": "[]"
+    }
+  }
+}

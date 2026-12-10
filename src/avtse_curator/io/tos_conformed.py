@@ -2,7 +2,7 @@
 
 Reads verified uncompressed tar volumes from:
   `/aispeech-cfs/voiceprint/data/multimodal/_local_overflow_20261118/.../avspeech_scaled_v1/conformed`
-using byte-offset `os.pread()` + SHA-256 verification directly into `/dev/shm` tmpfs, keeping raw
+using byte-offset `os.pread()` + SHA-256 verification directly into a persistent project staging directory, keeping raw
 cold storage 100% read-only and enforcing `1 video frame == 640 audio samples (40.0 ms @ 25fps/16kHz)`.
 """
 from __future__ import annotations
@@ -74,7 +74,7 @@ def parse_clip_stem(stem: str) -> tuple[str, float, float]:
 
 
 def check_shm_free_space(shm_dir: str | Path, min_free_mb: int = 2048) -> Path:
-    """Verify `/dev/shm` free capacity before staging cold media."""
+    """Verify the configured staging directory free capacity before staging cold media."""
     base = Path(shm_dir)
     probe = base
     while not probe.exists() and probe.parent != probe:
@@ -83,7 +83,7 @@ def check_shm_free_space(shm_dir: str | Path, min_free_mb: int = 2048) -> Path:
     free_mb = usage.free // (1024 * 1024)
     if free_mb < int(min_free_mb):
         raise RuntimeError(
-            f"Insufficient tmpfs free space at {probe}: {free_mb} MiB < required {min_free_mb} MiB"
+            f"Insufficient staging disk free space at {probe}: {free_mb} MiB < required {min_free_mb} MiB"
         )
     base.mkdir(parents=True, exist_ok=True)
     return base
@@ -166,7 +166,7 @@ class ConformedColdSnapshot:
         self,
         volume_label: str,
         *,
-        shm_dir: str | Path = "/dev/shm/avtse_engine_work",
+        shm_dir: str | Path = "/root/group-shared/voiceprint/work/avtse_engine_staging",
         min_shm_free_mb: int = 2048,
     ) -> Iterator[VolumeMediaReader]:
         if volume_label not in self.volumes:
@@ -183,7 +183,7 @@ class ConformedColdSnapshot:
 
 
 class VolumeMediaReader:
-    """Stages individual MP4 + WAV pairs from an open tar descriptor into `/dev/shm` via `pread`."""
+    """Stages individual MP4 + WAV pairs from an open tar descriptor into the configured staging directory via `pread`."""
 
     def __init__(self, fd: int, index: dict[str, ConformedMember], shm_dir: Path) -> None:
         self.fd = fd
@@ -212,7 +212,7 @@ class VolumeMediaReader:
 
     @contextmanager
     def stage_pair(self, clip_key: str) -> Iterator[tuple[Path, Path, str, str]]:
-        """Materialize `(mp4_path, wav_path, mp4_sha256, wav_sha256)` in `/dev/shm` and unlink on exit."""
+        """Materialize `(mp4_path, wav_path, mp4_sha256, wav_sha256)` in the configured staging directory and unlink on exit."""
         mp4_k = f"mp4/{clip_key}.mp4"
         wav_k = f"wav/{clip_key}.wav"
         if mp4_k not in self.index or wav_k not in self.index:

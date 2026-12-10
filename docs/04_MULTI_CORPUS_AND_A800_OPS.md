@@ -13,7 +13,7 @@
 ## 2. `dev_a800_2gpus` 资源规划与两阶段课程训练建议
 
 ### 硬件与存储黄金法则
-- **只读冷库 + `/dev/shm` 内存盘流式周转**：服务器配备 463 GiB 物理内存与 325 GiB `/dev/shm` tmpfs。所有原始媒体与冷库 `.tar` 保持 100% 只读，单 Worker 峰值 `/dev/shm` 占用低于 `120 MiB`。
+- **只读冷库 + 项目持久目录流式周转**：所有原始媒体与冷库 `.tar` 保持 100% 只读，流式解码暂存区默认绑定至项目共享目录 `/root/group-shared/voiceprint/work/avtse_engine_staging`（可通过 `paths.shm_staging_dir` 配置），单 Worker 峰值暂存占用低于 `120 MiB`。
 - **双卡 A800-80GB 并行分片**：通过 `--device-id 0` 与 `--device-id 1` 按卷/分片双进程并行，所有 ONNX 会话自动启用 `CUDAExecutionProvider`（`cudnn_conv_algo_search="HEURISTIC"`），单卡显存占用约 `3.5 ~ 6.0 GiB`。
 - **输出台账校验契约**：每个分片落盘 Zstd 压缩的 `*.curated.parquet` 及配套 `*.done.json`（记录 `parquet_sha256`、各门控淘汰原因分布、金银池留存率以及 `State B` 硬负例捕获数）。
 

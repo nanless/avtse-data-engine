@@ -232,6 +232,8 @@ def apply_post_lock_occlusion_event(
             mask[int(0.73 * H) : H, int(0.20 * W) : int(0.80 * W)] = 1.0
         sev = float(rng.uniform(0.44, 0.58))
     alpha = cv2.GaussianBlur(mask, (5, 5), 1.6)[..., None]
+    # Keep upper-face eye region [0 : int(0.50 * H)] 100% unblurred & intact
+    alpha[: int(0.50 * H)] = 0.0
     yy = np.linspace(0.88, 1.08, H, dtype=np.float32)[:, None, None]
     tex = np.clip(base_c[None, None, :] * yy, 0, 255)
     for idx, t in enumerate(range(st, ed)):

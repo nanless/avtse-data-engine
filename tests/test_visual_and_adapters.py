@@ -211,7 +211,7 @@ def test_jsonl_manifest_adapter_and_shot_cut_detector(tmp_path: Path) -> None:
     rows = [
         {
             "item_key": "candor_001_turn01",
-            "video_path": "/tmp/candor_001.mp4",
+            "video_path": str(tmp_path / "candor_001.mp4"),
             "group_id": "candor_session_001",
             "speaker_id": "spk_A",
             "face_x": 0.25,
