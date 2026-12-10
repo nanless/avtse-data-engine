@@ -694,10 +694,30 @@ class LongFormAVTSEDataset(Dataset):
         p_int_given_q = r_qs / max(r_qs + r_qq, 1e-6)
 
         if self.mode == "eval_deterministic":
-            tar_grp = self._eval_speaker_order[int(index) % len(self._eval_speaker_order)]
+            if bool(self.cfg.get("require_unoccluded_target", False)):
+                clean_grps = [
+                    g for g in self._eval_speaker_order
+                    if any(
+                        self.clean_pool[ci].real_occlusion_type_25hz is None
+                        or int(np.sum(self.clean_pool[ci].real_occlusion_type_25hz > 0)) == 0
+                        for ci in self.by_speaker[g]
+                    )
+                ]
+                cand_order = clean_grps if clean_grps else self._eval_speaker_order
+            else:
+                cand_order = self._eval_speaker_order
+            tar_grp = cand_order[int(index) % len(cand_order)]
         else:
             tar_grp = self.speaker_groups[int(rng.choice(len(self.speaker_groups), p=self._speaker_sample_probs))]
         tar_indices = list(self.by_speaker[tar_grp])
+        if bool(self.cfg.get("require_unoccluded_target", False)):
+            unocc_ti = [
+                ci for ci in tar_indices
+                if self.clean_pool[ci].real_occlusion_type_25hz is None
+                or int(np.sum(self.clean_pool[ci].real_occlusion_type_25hz > 0)) == 0
+            ]
+            if unocc_ti:
+                tar_indices = unocc_ti
         anchor_item = self.clean_pool[tar_indices[0]]
         H, W = anchor_item.face_rgb.shape[1:3]
 

@@ -616,7 +616,16 @@ class MultiCorpusAVTSECurator:
             "clean_span_end_frame": int(clean_f1),
             "clean_span_sec": round(best_span_frames / 25.0, 3),
             "active_speech_sec": decision.active_speech_sec,
-            "occluded_speech_sec": round(seg.occluded_speech_frames / 25.0, 3),
+            "occluded_speech_sec": round(
+                max(
+                    int(seg.occluded_speech_frames),
+                    int(np.sum((vis_track.occlusion_type_25hz[clean_f0:clean_f1] > 0) & (p_vad_25hz[clean_f0:clean_f1] >= 0.45)))
+                    if clean_f1 > clean_f0
+                    else 0,
+                )
+                / 25.0,
+                3,
+            ),
             "num_merged_phrases": seg.num_merged_phrases,
             "num_clip_cuts": seg.num_clip_cuts,
             "global_av_lag_frames": decision.global_av_lag_frames,

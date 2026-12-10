@@ -42,6 +42,7 @@ BENCHMARK_BUCKETS: dict[str, dict[str, Any]] = {
             "av_jitter_prob": 0.0,
             "piecewise_freeze_prob": 0.0,
             "post_lock_occlusion_prob": 0.0,
+            "require_unoccluded_target": True,
             "rir": {"enabled": True, "reverb_target_policy": "preserve_full", "rt60_range_s": [0.18, 0.48], "allow_dry": True},
         },
         "video_degrade": False,
@@ -106,6 +107,7 @@ BENCHMARK_BUCKETS: dict[str, dict[str, Any]] = {
             "av_jitter_prob": 0.0,
             "piecewise_freeze_prob": 0.0,
             "post_lock_occlusion_prob": 0.0,
+            "require_unoccluded_target": True,
             "rir": {
                 "enabled": True,
                 "reverb_target_policy": "preserve_full",
@@ -134,6 +136,7 @@ BENCHMARK_BUCKETS: dict[str, dict[str, Any]] = {
             "av_jitter_prob": 0.0,
             "piecewise_freeze_prob": 0.0,
             "post_lock_occlusion_prob": 0.0,
+            "require_unoccluded_target": True,
             "rir": {"enabled": True, "reverb_target_policy": "preserve_full", "rt60_range_s": [0.18, 0.48], "allow_dry": True},
         },
         "video_degrade": False,
