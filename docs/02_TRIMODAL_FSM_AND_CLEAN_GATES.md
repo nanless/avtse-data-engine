@@ -1,3 +1,5 @@
+> **`v2.1.0` 口径更新说明**：自 `v2.1.0` 起，准入门限已升级为**自然混响完全保留、零波形修改（`used_phase_mask_purifier=False`）、仅拦截剪辑切镜/静音过短/音画错位/多人重叠串音四类真缺陷**，并支持目标锁定后 `STATE_C_OCCLUDED` 转身/遮挡持续独白保留与 `.done.json` `engine_commit_hash` 溯源。最新门限与实测留存率请以 [`06_V2_ROOT_CAUSE_FIXES_OCCLUSION_AND_RETENTION_AUDIT.md`](06_V2_ROOT_CAUSE_FIXES_OCCLUSION_AND_RETENTION_AUDIT.md) 为准。
+
 # 02. 多数据集零漂移流式接入、三模态 25Hz 状态机与五级干声准入门控
 
 `avtse-data-engine` 将所有输入多模态语料（AVSpeech、VoxCeleb2、VoxBlink2、LRS2/LRS3、CANDOR、RoomReader、UniTalk-ASD、Real-World-AVSE 及自定义 JSONL 清单）统一到同一套物理时钟与多模态质检契约之下。
