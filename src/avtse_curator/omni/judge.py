@@ -2,9 +2,9 @@
 
 Implements the Layer-2 / Layer-3 cascade from our 2026 architecture:
   1. `OmniBorderlineJudge`: evaluates only `BORDERLINE_REVIEW` clips (5-15% gray zone) using a local
-     2xA800 Omni model (`WeMM-Video-9B` / `Qwen3-Omni-30B`) or low-cost Omni API, emitting calibrated
+     2xA800 Omni model (`Qwen3-Omni-30B`; `WeMM-Video-9B` optional) or low-cost Omni API, emitting calibrated
      admission verdicts + rich natural-language semantic profiles.
-  2. `OmniDualBlindBenchmarkAuditor`: runs TWO heterogeneous Omni models (e.g. local `WeMM-Video-9B`
+  2. `OmniDualBlindBenchmarkAuditor`: runs TWO heterogeneous Omni models (e.g. local `Qwen3-Omni-30B`
      + cloud `Qwen3.8-Omni-Flash` / `Gemini 3.8 Flash`) blindly on candidate test-set clips; auto-
      commits high-confidence agreements and exports ONLY the ~5% disagreements for human review!
 """

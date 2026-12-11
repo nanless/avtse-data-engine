@@ -1,11 +1,12 @@
 """Unified OpenAI-Compatible Multimodal (Video + Audio) Client for 2026 Omni LLMs.
 
-Works identically across:
-  - Self-hosted 2xA800 vLLM / SGLang endpoints (`WeMM-Video-9B`, `WeMM-Video-35B-A3B`,
-    `Qwen3-Omni-30B-A3B`, `Nemotron-3-Nano-Omni`, `MiniCPM-o-4.5`, `video-SALMONN-2-Pro`);
-  - Cloud / internal OpenAI-compatible Omni gateways (`qwen3.8-omni-flash`, `gemini-3.8-flash`,
+Works with OpenAI-compatible `/chat/completions` endpoints:
+  - Self-hosted 2xA800 vLLM / SGLang (`Qwen3-Omni-30B-A3B`, `Nemotron-3-Nano-Omni`;
+    `WeMM-Video-9B` requires its patched vLLM and is optional);
+  - Cloud / internal Omni gateways (`qwen3.8-omni-flash`, `gemini-3.8-flash`,
     `gemini-3.1-pro`, `gemini-4-hydrogen`).
 
+Model-specific media fields may need adapters; the default is 2 fps JPEG frames + WAV.
 Security invariant: NEVER hardcodes API keys; resolves credentials strictly from environment variables.
 """
 from __future__ import annotations

@@ -89,4 +89,4 @@ avtse-eval-benchmark \
 如果要在真实录制的无干声测试集（如本机已有的 `RealSSA-Real`、`Real-World-AVSE`、`CANDOR` 留出会话、`MISP`）上评测：
 1. 用 `avtse_curator.benchmark.evaluate_bidirectional_visual_bypass` 做**双向配对防作弊检查**（同一双人视频分别喂 A 和 B 的脸，确认模型不是偷懒一直输出声音大的人）；
 2. 用 `evaluate_reference_free_real_episode` 统计 **静音段 `FER` + `Qwen3-ASR` 词错误率 WER + 目标声纹余弦/串音差值 + `DNSMOS-P808`**；
-3. 用 `avtse-omni-audit` 让本地 `WeMM-Video-9B` 与云端 `Qwen3.8-Omni-Flash` / `Gemini` 对真实测试集做双盲质检，只把 5% 分歧样本交给人工 1 分钟复核！
+3. 用 `avtse-omni-audit` 让本地 `Qwen3-Omni-30B`（或可选 `WeMM-Video-9B`）与云端 `Qwen3.8-Omni-Flash` / `Gemini` 对真实测试集做双盲质检，只把 5% 分歧样本交给人工 1 分钟复核！

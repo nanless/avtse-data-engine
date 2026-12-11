@@ -26,7 +26,7 @@
 ## 第 4 关：四级真缺陷安检门（自然混响 100% 放行） + 2026 Omni 灰区裁判
 - **四道安检门只查真毛病**：① 信号硬伤（静音/削顶/窄带）② 视觉硬伤（硬切/丢脸）③ 同步硬伤（静态配音/失步）④ 纯净硬伤（串音/换人/SWIPE 或 FireRedVAD 检出强 BGM）。
 - **绝不因 `C50` 低或 `DNSMOS` 低拒收自然混响！** 通过的样本 100% 保留仅过 20 Hz 高通的原始波形，分 `TIER_GOLD` / `TIER_SILVER` 落盘，且强制断言音频长度 == 视频帧数 × 640。
-- **可选灰区大模型复核（`enable_borderline_tier: true`）**：没有硬伤但软指标拿不准的 5%~15% 样本路由到 `BORDERLINE_REVIEW`，交由 **`avtse-omni-audit`**（本地 2×A800 `WeMM-Video-9B` 或云端 `Qwen3.8-Omni-Flash` / `Gemini`）做联合音视频终审与自然语言画像！
+- **可选灰区大模型复核（`enable_borderline_tier: true`）**：没有硬伤但软指标拿不准的 5%~15% 样本路由到 `BORDERLINE_REVIEW`，交由 **`avtse-omni-audit`**（本地 2×A800 `Qwen3-Omni-30B`，`WeMM-Video-9B` 可选；或云端 `Qwen3.8-Omni-Flash` / `Gemini`）做联合音视频终审并输出 JSON 语义画像！
 
 <details>
 <summary>🔬 展开查看：2d106det 实证唇部孔径 MAR 与 SWIPE 伴奏公式</summary>

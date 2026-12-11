@@ -470,7 +470,7 @@ def main_eval_benchmark() -> None:
 
 
 def main_omni_audit() -> None:
-    """Audit BORDERLINE_REVIEW or test-set clips with local (WeMM-Video / Qwen3-Omni) or cloud Omni LLMs."""
+    """Audit BORDERLINE_REVIEW or test-set clips with local (Qwen3-Omni / optional WeMM) or cloud Omni LLMs."""
     import pyarrow.parquet as pq
     import soundfile as sf
 
@@ -486,6 +486,14 @@ def main_omni_audit() -> None:
     ap.add_argument("--assets-dir", required=True, help="Curated assets dir containing .npz & .target.wav")
     ap.add_argument("--tiers", nargs="+", default=["BORDERLINE_REVIEW"], help="Filter tiers to audit")
     ap.add_argument("--max-clips", type=int, default=50)
+    ap.add_argument(
+        "--media-mode",
+        choices=("frames_plus_audio", "video_url", "audio_only"),
+        default="frames_plus_audio",
+        help="frames_plus_audio = 2fps JPEG frames + full WAV (default); video_url = native MP4; audio_only = WAV only",
+    )
+    ap.add_argument("--sample-fps", type=float, default=2.0, help="Frame sampling rate for frames_plus_audio mode")
+    ap.add_argument("--max-frames", type=int, default=24, help="Maximum JPEG frames per clip for frames_plus_audio mode")
     ap.add_argument("--primary-url", required=True, help="OpenAI-compatible base URL (local vLLM or cloud)")
     ap.add_argument("--primary-model", required=True, help="e.g. tencent/WeMM-Video-9B or qwen3.8-omni-flash")
     ap.add_argument("--primary-key-env", default="AVTSE_OMNI_API_KEY")
@@ -506,7 +514,7 @@ def main_omni_audit() -> None:
     items = []
     for r in picked:
         an = r.get("asset_pack")
-        face, wav = None, None
+        face, wav, mp4 = None, None, None
         if an:
             ap_npz = assets_p / str(an)
             if ap_npz.is_file():
@@ -523,13 +531,19 @@ def main_omni_audit() -> None:
                     if wp.is_file():
                         wav, _ = sf.read(str(wp), dtype="float32")
                         break
-        if face is None and wav is None:
+                for suffix in (".mp4", ".borderline.mp4"):
+                    vp = ap_npz.with_name(base_stem + suffix)
+                    if vp.is_file():
+                        mp4 = str(vp)
+                        break
+        if face is None and wav is None and mp4 is None:
             continue
         items.append(
             {
                 "clip_key": r["clip_key"],
                 "frames_rgb": face,
                 "audio_16k": wav,
+                "mp4_path": mp4,
                 "duration_s": float(r.get("clean_span_sec") or r.get("duration_s") or 0.0),
                 "preliminary_flags": json.loads(r.get("reject_reasons_json") or "[]"),
                 "c50_db": r.get("brouhaha_c50_db"),
@@ -538,13 +552,29 @@ def main_omni_audit() -> None:
 
     j1 = OmniBorderlineJudge(
         OpenAICompatibleOmniClient(
-            OmniModelEndpoint("primary", args.primary_url, args.primary_model, api_key_env=args.primary_key_env)
+            OmniModelEndpoint(
+                "primary",
+                args.primary_url,
+                args.primary_model,
+                api_key_env=args.primary_key_env,
+                media_mode=args.media_mode,
+                sample_fps=args.sample_fps,
+                max_frames=args.max_frames,
+            )
         )
     )
     if args.secondary_url and args.secondary_model:
         j2 = OmniBorderlineJudge(
             OpenAICompatibleOmniClient(
-                OmniModelEndpoint("secondary", args.secondary_url, args.secondary_model, api_key_env=args.secondary_key_env)
+                OmniModelEndpoint(
+                    "secondary",
+                    args.secondary_url,
+                    args.secondary_model,
+                    api_key_env=args.secondary_key_env,
+                    media_mode=args.media_mode,
+                    sample_fps=args.sample_fps,
+                    max_frames=args.max_frames,
+                )
             )
         )
         rep = OmniDualBlindBenchmarkAuditor(j1, j2).audit_batch(items, out_json=args.out_json)
@@ -557,6 +587,7 @@ def main_omni_audit() -> None:
                 duration_s=it["duration_s"],
                 preliminary_flags=it["preliminary_flags"],
                 c50_db=it["c50_db"],
+                mp4_path=it.get("mp4_path"),
             ).to_dict()
             for it in items
         ]

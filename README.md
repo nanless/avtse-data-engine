@@ -79,7 +79,7 @@ avtse-inspect-html --mode mixing --samples 4 --episode-sec 16.0 --out-html outpu
 - `avtse-curate-corpus` / `avtse-curate-fleet`：单卡 / 双卡多进程跑离线提纯（A800 单路稳态 **~1.9 秒/条**）
 - `avtse-inspect-html`：生成离线交互式 HTML 试听体检页（支持 `1/2` 键零延迟切换混合音与答案音）
 - `avtse-build-benchmark` / `avtse-eval-benchmark`：构建与评测 6 大分桶固化可复现测试集
-- `avtse-omni-audit`：接入 2026 多模态 Omni 大模型（`WeMM-Video-9B` / `Qwen3.8-Omni-Flash` / `Gemini`）做灰区裁判与测试集双盲复核
+- `avtse-omni-audit`：接入 2026 多模态 Omni 大模型（本地 `Qwen3-Omni-30B`，`WeMM-Video-9B` 可选；云端 `Qwen3.8-Omni-Flash` / `Gemini`）做灰区裁判与测试集双盲复核
 - `avtse-verify-e2e`：端到端训练前反向与评测冒烟检查
 
 ---

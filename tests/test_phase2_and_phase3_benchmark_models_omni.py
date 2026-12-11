@@ -226,3 +226,104 @@ def test_phase3_omni_prompt_parsing_payload_and_dual_blind_auditor(tmp_path: Pat
     assert rep["consensus_admit_count"] == 1
     assert rep["human_review_count"] == 1
     assert (tmp_path / "dual_audit.json").is_file()
+
+
+def test_phase3_omni_media_modes_payload(tmp_path: Path) -> None:
+    mp4 = tmp_path / "clip.mp4"
+    mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42demo")
+    endpoint = OmniModelEndpoint(
+        "gemini", "http://stub/v1", "gemini-3.8-flash", media_mode="video_url"
+    )
+    client = OpenAICompatibleOmniClient(endpoint)
+    payload = client.build_chat_payload(system_prompt="sys", user_prompt="usr", mp4_path=mp4)
+    types = [p["type"] for p in payload["messages"][1]["content"]]
+    assert "video_url" in types and types[-1] == "text"
+    try:
+        client.build_chat_payload(system_prompt="sys", user_prompt="usr")
+    except ValueError as exc:
+        assert "mp4_path" in str(exc)
+    else:
+        raise AssertionError("video_url mode must reject a missing mp4_path")
+
+
+def test_phase3_omni_cli_video_url_wires_mp4(tmp_path: Path, monkeypatch) -> None:
+    import sys
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from avtse_curator import cli as cli_mod
+    from avtse_curator.omni.client import OpenAICompatibleOmniClient as _Client
+
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    np.savez(
+        assets / "clip.borderline.npz",
+        face_rgb=np.zeros((5, 112, 112, 3), dtype=np.uint8),
+    )
+    (assets / "clip.borderline.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42demo")
+    pq.write_table(
+        pa.table(
+            {
+                "clip_key": ["clip"],
+                "clean_tier": ["BORDERLINE_REVIEW"],
+                "asset_pack": ["clip.borderline.npz"],
+                "clean_span_sec": [1.0],
+                "duration_s": [1.0],
+                "reject_reasons_json": ["[]"],
+                "brouhaha_c50_db": [20.0],
+            }
+        ),
+        tmp_path / "curated.parquet",
+    )
+    out_json = tmp_path / "omni.json"
+    captured: dict[str, object] = {}
+
+    def fake_infer_text(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        frames_rgb=None,
+        wav_bytes=None,
+        mp4_path=None,
+        **_: object,
+    ) -> str:
+        captured["mp4_path"] = mp4_path
+        captured["payload"] = self.build_chat_payload(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            frames_rgb=frames_rgb,
+            wav_bytes=wav_bytes,
+            mp4_path=mp4_path,
+        )
+        return json.dumps({"admit_as_clean_target": True, "confidence": 0.9, "scene_summary_zh": "ok"})
+
+    monkeypatch.setattr(_Client, "infer_text", fake_infer_text)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "avtse-omni-audit",
+            "--parquet",
+            str(tmp_path / "curated.parquet"),
+            "--assets-dir",
+            str(assets),
+            "--primary-url",
+            "http://stub/v1",
+            "--primary-model",
+            "stub-omni",
+            "--media-mode",
+            "video_url",
+            "--out-json",
+            str(out_json),
+        ],
+    )
+    cli_mod.main_omni_audit()
+    assert str(captured["mp4_path"]).endswith("clip.borderline.mp4")
+    payload = captured["payload"]
+    assert isinstance(payload, dict)
+    types = [p["type"] for p in payload["messages"][1]["content"]]
+    assert "video_url" in types
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    assert report["verdicts"][0]["admit_as_clean_target"] is True

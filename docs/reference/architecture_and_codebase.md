@@ -59,7 +59,7 @@ avtse-data-engine/
 │   │   └── evaluator.py                       # 统一基准分桶评测与评分卡导出器
 │   ├── omni/
 │   │   ├── prompts.py                         # 2026 Omni 音视频质检结构化 JSON Prompt 与 <think> 鲁棒解析
-│   │   ├── client.py                          # 统一 OpenAI 兼容多模态客户端（本地 vLLM WeMM/Qwen3-Omni + 云端 Qwen3.8/Gemini）
+│   │   ├── client.py                          # 统一 OpenAI 兼容多模态客户端（本地 vLLM Qwen3-Omni，WeMM 可选；云端 Qwen3.8/Gemini）
 │   │   └── judge.py                           # OmniBorderlineJudge 灰区裁判 & OmniDualBlindBenchmarkAuditor 双盲投票器
 │   └── viz/
 │       └── html_inspector.py                  # 零 CDN 交互式离线 HTML 数据体检与 Web Audio 1/2 键热切换试听器
@@ -74,7 +74,7 @@ avtse-data-engine/
 [离线提纯] 原始视频/音频 ──► Stage-0 20ms 音频早退 ──► 批处理 InsightFace (b=32) + Viterbi + 切镜检测
    ──► 112×112 裁剪 + 真实遮挡 ──► ASD/Sync ──► 固定桶 ReDimNet2 ──► 25Hz FSM ──► 4 级无损门控
    ├── 正样本 (GOLD/SILVER) ──► .target.wav (20Hz HPF 原波) + .npz (全脸/C50/遮挡/声纹/人脸原型/框)
-   ├── 灰区 (BORDERLINE_REVIEW) ──► avtse-omni-audit (WeMM-Video-9B / Qwen3.8-Omni-Flash 终审)
+   ├── 灰区 (BORDERLINE_REVIEW) ──► avtse-omni-audit (Qwen3-Omni-30B / Qwen3.8-Omni-Flash 终审；WeMM 可选)
    ├── 负样本 (State-B >=10f) ──► .neg.npz (纯视觉无音频)
    └── Stage-1.5 双模态聚类 ──► global_speaker_cluster_id (train ∩ eval == ∅)
 

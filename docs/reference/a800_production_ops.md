@@ -24,7 +24,7 @@
 
 ### 2. 已下载强力模型权重
 - 现行提纯核心：`Nemotron-3 Diarization`、`ReDimNet2-Plus`、`Brouhaha`、`DNSMOS`、`InsightFace buffalo_l`；
-- 可扩展升级权重（路径与状态已核验）：`Qwen3-Omni-30B-A3B-Instruct`（66G）、`Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16`（62G）、`MiniCPM-o-4_5`（19G）、`nvidia/audio-flamingo-next-hf`（15.4G）、`facebook/pe-a-frame-large`（5.7G）、`FireRedVAD`、`Qwen3-ASR-1.7B` + `Qwen3-ForcedAligner-0.6B`、`AV-HuBERT` 代码仓；`facebook/sam-audio-large` / `sam-audio-judge` 权重、`stable_syncnet16.onnx`、`BiSeNet 79999_iter.pth` 在本次检索的模型根目录未找到，标为“待核验/待下载”。
+- 可扩展升级权重（路径与状态已核验）：`Qwen3-Omni-30B-A3B-Instruct`（66G）、`Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16`（62G）、`MiniCPM-o-4_5`（19G）、`nvidia/audio-flamingo-next-hf`（15.4G）、`facebook/pe-a-frame-large`（5.7G）、`FireRedVAD`、`Qwen3-ASR-1.7B` + `Qwen3-ForcedAligner-0.6B`、`AV-HuBERT` 代码仓；`facebook/sam-audio-large` / `sam-audio-judge` 权重、`stable_syncnet16.onnx`、`BiSeNet 79999_iter.pth` 在本次检索的模型根目录未找到，标为“待核验/待下载”。完整路径/体积/许可见 [`model_asset_manifest.md`](model_asset_manifest.md)。
 
 ---
 
