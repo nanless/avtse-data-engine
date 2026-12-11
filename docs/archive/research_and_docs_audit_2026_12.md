@@ -145,22 +145,23 @@
   - 若要支持原生视频，补 `--media-mode`、`--sample-fps`、`--max-frames`，并把 `mp4_path` 传入 `items`；
   - Gemini Decision 1 另写独立客户端，或明确“当前未接入”。
 
-### P1-6 `1.88 s/clip` 与 `13.7×` 不能从归档报告复现
+### P1-6 `1.88 s/clip` 与 `13.7×` 与逐条分布不一致
 
 - **位置**：
   - `docs/archive/v1_to_v2p1_evolution_and_retention_audit.md:15`
   - `docs/reference/a800_production_ops.md:36`
 - **原文**：v2.2.0 为 `1.88 s/clip`、`13.7×`。
-- **归档证据**：`outputs/audits/v2p2_retention_audit_report.json`
+- **归档证据**：`outputs/v2p2_audit_run/*.curated.parquet` 的 `elapsed_ms` 逐条字段
   - 60 条（train 40 + test 20）；
-  - `train_audit.summary.elapsed_sec = 92.36`，`test_audit.summary.elapsed_sec = 43.86`，合计 **136.22 s** → **2.27 s/clip**；
-  - 顶层 `elapsed_total_sec = 131.01` → **2.18 s/clip**；
-  - 报告没有逐条 `elapsed_ms` 字段，无法复现 `1.88`；
+  - 合计 **1407.68 ms（中位）**、**2100.34 ms（均值）**；去掉每个 shard 首条 warmup 后均值 **1575.54 ms**；
+  - 首条分别为 **17,929.61 ms / 16,709.49 ms**（模型加载），随后多在 0.75–2.8 s；
+  - `outputs/audits/v2p2_retention_audit_report.json` 的聚合 136.22 s / 60 = 2.27 s/clip（含启动开销），顶层 131.01 s / 60 = 2.18 s/clip；
+  - `1.88 s` 落在中位 1.41 s 与均值 2.10 s 之间，但不是中位/均值/warmup 后均值的任一标准统计量；
   - `outputs/v2p2_audit_run/*.done.json` 显示 `engine_commit_hash=4065a33...`、`engine_git_dirty=true`，不是洁净提交。
-- **判定**：**C（数字与归档证据不一致）**。
+- **判定**：**C（数字与逐条分布不一致）**。
 - **建议修正**：
-  - 若 `1.88` 来自另一轮未归档测量，补上原始日志/逐条耗时；
-  - 否则改成 `2.18–2.27 s/clip`，相对 `25.8 s` 约 **11.3–11.8×**，不是 `13.7×`；
+  - 改成“中位 `1.41 s/clip`（`18.3×`）；均值 `2.10 s/clip`（`12.3×`）；warmup 后均值 `1.58 s/clip`（`16.4×`）”；
+  - 若保留 `1.88`，必须说明它是哪一种 trimmed/加权统计量，并给出可复算脚本；
   - 同时标注 v2.2 审计是 dirty tree，需在洁净提交上重跑后对外引用。
 
 ### P1-7 `Qwen3-ForcedAligner` 是 80 ms，不是 32 ms

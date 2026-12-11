@@ -4,7 +4,7 @@
 
 | 编号 | 严重度 | 涉及模块 | 缺陷根因 | `v2.2.0` 根治方案 |
 |---:|:---:|---|---|---|
-| **#22** | P0 | `audio/onnx_models.py` | 动态 `(B, L)` 触发 cuDNN 9.10 `HEURISTIC` 5.6s/次全网重搜索，占整条耗时 87.9% | `ReDimNet2` 固定双 Bucket Session `(16,19200)/(16,9600)` + `Nemotron-3` Mel 分桶补零 + `ArcFace/2d106` 固定 `b=32`，单路提速 **13.7×** |
+| **#22** | P0 | `audio/onnx_models.py` | 动态 `(B, L)` 触发 cuDNN 9.10 `HEURISTIC` 5.6s/次全网重搜索，占整条耗时 87.9% | `ReDimNet2` 固定双 Bucket Session `(16,19200)/(16,9600)` + `Nemotron-3` Mel 分桶补零 + `ArcFace/2d106` 固定 `b=32`，单路中位 **1.41 s/clip**（约 **18.3×**；均值 2.10 s/clip，约 **12.3×**） |
 | **#23** | P0 | `pipeline/quality_gates.py`, `curator_worker.py` | `seg.is_valid=False (silent_or_short_speech)` 漏拦导致 7.7% 已存正样本音频全长但视频截断错位 | 拦截一切非空 `segment_reject_code` + 落盘前音画长度/起止帧强断言 |
 | **#24** | P0 | `dataset/longform_mixer.py`, `rir_acoustics.py` | 自然低 C50 样本保留全混响、但 >85% 干声+RIR 样本强切 50ms 去混响，且干扰人不同房 | 默认 `reverb_target_policy="preserve_full"` + 停口 `reverb_tail_collar_25hz` + 干扰 C50/RT60 同房一致门控 |
 | **#25** | P0 | `visual/cropper.py` | “双颊”坐标 `0.30H..0.48H` 实框双眼/眉毛/眼镜导致 44% 假遮挡；2D 偏航阈值 `0.64` 几何不可达 | 改采额头+外中颊中位数肤色并采用带符号水平眼轴偏航比；移除不稳定 3 点重仿射 |

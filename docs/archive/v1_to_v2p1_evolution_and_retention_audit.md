@@ -12,7 +12,7 @@
 | **`v1.0.0-patched`** | 历史中间态 | 1,000 | 21 (2.1%) | 184 (18.4%) | **20.50%** | ~24 s/clip | 第一阶段 17 项工程与算法审计修复 |
 | **`v2.0.0`** | `outputs/audits/v2_retention_audit_report.json` | 300 | 62 (20.7%) | 17 (5.7%) | **26.33%** | 23.5 s/clip | 落地 Fix 1~5，取消 C50/BAK 拒收，挽救 93.7% 自然混响好片 |
 | **`v2.1.0`** | `outputs/audits/v2p1_clean_commit_verify.json` | 30 | 10 (33.3%) | 2 (6.7%) | **40.00%** | 22.5 s/clip | 引入 `raw_vad_mask_25hz`、40 位 Git Hash 溯源、`-30 dB` 全零守卫 |
-| **`v2.2.0`（现行）** | `outputs/audits/v2p2_retention_audit_report.json` | 60 (train 40 + test 20) | 16 (26.7%) | 1 (1.7%) | **28.33%** | **`1.88 s/clip`**（**13.7×**） | 根除 190× ReDimNet cuDNN 退化、根除 7.7% 音画错位、修 44% 假遮挡、统一 `preserve_full` 混响契约、7/7 探针 100% 精准命中、上线双轨基准与 Omni 审计 |
+| **`v2.2.0`（现行）** | `outputs/audits/v2p2_retention_audit_report.json` | 60 (train 40 + test 20) | 16 (26.7%) | 1 (1.7%) | **28.33%** | **中位 `1.41 s/clip`（`18.3×`）；均值 `2.10 s/clip`（`12.3×`）** | 根除 190× ReDimNet cuDNN 退化、根除 7.7% 音画错位、修 44% 假遮挡、统一 `preserve_full` 混响契约、7/7 探针 100% 精准命中、上线双轨基准与 Omni 审计 |
 
 ---
 

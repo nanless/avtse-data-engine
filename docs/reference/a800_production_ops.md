@@ -17,14 +17,14 @@
 ## 二、本机已落盘可直接复用的黄金资产一览
 
 ### 1. 语料与声学库
-- **大规模野生底池**：`AVSpeech`（`2.4T` 161 卷 `.tar`）、`VoxCeleb2`（`1.3T` + 热盘 `622G`）、`LRS2/LRS3/MuAViC`（`464G`）、`Chinese-Lips / Mandarin-AVSR`（`134G`）；
-- **自然多方对话（强烈优先接入！）**：**`CANDOR`（`887G`，166 个 `.zip` 1,656 场独立双轨对话）**、**`RoomReader`（`160G`，30 场多方会议）**、**`MISP`（`184G`，远场客厅/会议）**；
+- **大规模野生底池**：`AVSpeech`（`2.4T` 161 卷 `.tar`）、`VoxCeleb2`（`1.3T` + 热盘 `622G`）、`LRS2/LRS3/MuAViC`（`464G`）、`Chinese-LiPS`（`23G`，另有 `mandarin_avsr` 等目录；合计约 `134G`）；
+- **自然多方对话（强烈优先接入！）**：**`CANDOR`（`887G`，166 个 `.zip` 1,656 场独立双轨对话）**、**`RoomReader`（`149G`，322 个 mp4 clip，30 场多方会议）**、**`MISP`（`184G`，远场客厅/会议）**；
 - **真实世界测试基准**：`RealSSA`（`80G`，含 `faces/mouth/transcripts/metadata.jsonl`）、`Real-World-AVSE`（`8.8G`）、`UniTalk-ASD`（`101G`）、`AVCocktail`（`39G`）；
-- **真实 RIR 与三层自然噪声库**（`/root/group-shared/voiceprint/data/noise/`）：`OpenSLR28 RIRS_NOISES`（325 条带 `room_id` 实测 RIR）、`wham-noise`（2.8 万真实咖啡馆/酒吧）、`chime4noise`（50 小时咖啡/街景/公交）、`DEMAND-noise`（净场景）、`QUT-noise`、`manually_recorded_noises`（白名单日常事件）、`freesound_downloaded_noises`（白名单事件）、`musan/music`（仅 `ANNOTATIONS vocal==N` 纯器乐）。`DNS5`/`AudioSet` 因含大量警笛/尖啸/人声，默认不再作为主噪声源。
+- **真实 RIR 与三层自然噪声库**（`/root/group-shared/voiceprint/data/noise/`）：`OpenSLR28 RIRS_NOISES`（`real_rirs_isotropic_noises` 下 417 个 wav；其中 325 条带 `room_id` 的实测 RIR，其余为 isotropic noise）、`wham-noise`（2.8 万真实咖啡馆/酒吧）、`chime4noise`（50 小时咖啡/街景/公交）、`DEMAND-noise`（净场景）、`QUT-noise`、`manually_recorded_noises`（白名单日常事件）、`freesound_downloaded_noises`（白名单事件）、`musan/music`（仅 `ANNOTATIONS vocal==N` 纯器乐）。`DNS5`/`AudioSet` 因含大量警笛/尖啸/人声，默认不再作为主噪声源。
 
 ### 2. 已下载强力模型权重
 - 现行提纯核心：`Nemotron-3 Diarization`、`ReDimNet2-Plus`、`Brouhaha`、`DNSMOS`、`InsightFace buffalo_l`；
-- 可扩展升级权重（本机已下载）：`facebook/sam-audio-large`（13.8G）、`facebook/sam-audio-judge`（11.4G）、`facebook/pe-a-frame-large`（5.7G）、`Qwen3-Omni-30B-A3B-Instruct`（66G）、`nvidia/audio-flamingo-next-hf`（15.4G）、`FireRedVAD`、`Qwen3-ASR-1.7B` + `Qwen3-ForcedAligner-0.6B`、`stable_syncnet16.onnx`（1.5G）、`BiSeNet face-parsing`（`79999_iter.pth`）、`AV-HuBERT`。
+- 可扩展升级权重（路径与状态已核验）：`Qwen3-Omni-30B-A3B-Instruct`（66G）、`Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16`（62G）、`MiniCPM-o-4_5`（19G）、`nvidia/audio-flamingo-next-hf`（15.4G）、`facebook/pe-a-frame-large`（5.7G）、`FireRedVAD`、`Qwen3-ASR-1.7B` + `Qwen3-ForcedAligner-0.6B`、`AV-HuBERT` 代码仓；`facebook/sam-audio-large` / `sam-audio-judge` 权重、`stable_syncnet16.onnx`、`BiSeNet 79999_iter.pth` 在本次检索的模型根目录未找到，标为“待核验/待下载”。
 
 ---
 
@@ -33,7 +33,9 @@
 | 版本 | 单 Worker 稳态耗时 | 单 Worker 速度 | 纯静音废片早退耗时 | 双卡 A800 (10 Workers) 推算 | 跑完 200 万 AVSpeech |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | `v2.1.0` 旧版 | `23.5–25.8 s/clip` | ~145 clips/h | `23,500 ms` | ~1,450 clips/h (6W) | ~58 天 |
-| **`v2.2.0` 现版** | **`1.88 s/clip`**（**13.7×**） | **`~1,917 clips/h`** | **`20.8 ms`**（**1,130×**） | **`~19,000–24,000 clips/h`** | **~3.5–4.4 天** |
+| **`v2.2.0` 现版** | **中位 `1.41 s/clip`（`18.3×`）；均值 `2.10 s/clip`（`12.3×`）** | **`~1,700–2,550 clips/h`** | **`20.8 ms`**（**1,130×**） | **`~17,000–25,500 clips/h`** | **~3.3–4.9 天** |
+
+> 注：`1.41/2.10 s/clip` 由 `outputs/v2p2_audit_run/*.curated.parquet` 的 `elapsed_ms` 逐条复算（60 条；首条含约 17 s 模型加载）；`20.8 ms` 早退为单次实测，逐条日志未归档。
 
 ---
 

@@ -2,7 +2,7 @@
 
 # 06. `v2.1.0` 数据引擎根因修复、自然混响保留口径、受控探针核验、300 条冷库留存审计与 58 项单测全清单
 
-本文档基于双卡 NVIDIA A800 服务器（`dev_a800_2gpus`）持久归档的真实 `.done.json`、`.curated.parquet` 以及 `outputs/audits/{v2_retention_audit_report.json,v2p1_clean_commit_verify.json}`，如实披露 `avtse-data-engine` 从 `v1.0.0` 到 `v2.1.0` 的实测留存率演进、五项核心算法根因修复方程、受控正负真实样本探针读数、冷库 300 条野生样本逐级拒绝漏斗统计，以及全仓 **14 个测试文件共 58 个单元测试函数**的完整核验清单。
+本文档基于双卡 NVIDIA A800 服务器（`dev_a800_2gpus`）持久归档的真实 `.done.json`、`.curated.parquet` 以及 `outputs/audits/{v2_retention_audit_report.json,v2p1_clean_commit_verify.json}`，如实披露 `avtse-data-engine` 从 `v1.0.0` 到 `v2.1.0` 的实测留存率演进、五项核心算法根因修复方程、受控正负真实样本探针读数、冷库 300 条野生样本逐级拒绝漏斗统计，以及 v2.1.0 时点全仓 **14 个测试文件共 58 个单元测试函数**的完整核验清单（历史快照；当前仓库为 85 项测试）。
 
 ## 1. 历次实测留存率演进总表与小样本统计声明（100% 落盘回执核验）
 
