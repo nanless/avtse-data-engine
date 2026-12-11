@@ -172,17 +172,18 @@
 - **判定**：**D（数字错误）**。
 - **建议修正**：改为“80 ms 词级时间戳分辨率”；若需要 32 ms 精度，需另接 MFA/其他对齐器。
 
-### P1-8 `SAM-Audio` / `SAM-Audio Judge` 权重未在模型根目录找到
+### P1-8 `SAM-Audio`、`SyncNet`、`BiSeNet` 资产声明未全部落地
 
 - **位置**：`docs/reference/a800_production_ops.md:27`
 - **原文**：
-  > `facebook/sam-audio-large`（13.8G）、`facebook/sam-audio-judge`（11.4G）……本机已下载。
+  > `facebook/sam-audio-large`（13.8G）、`facebook/sam-audio-judge`（11.4G）……`stable_syncnet16.onnx`（1.5G）、`BiSeNet face-parsing`（`79999_iter.pth`）……本机已下载。
 - **资产核对**：
   - `/root/group-shared/voiceprint/models/a800_2gpus/code/github_repos/sam-audio/` 只有代码仓与 `.checkpoints/imagebind_huge.pth`；
   - 未找到 `sam-audio-large` / `sam-audio-judge` 的 safetensors；
-  - `pe-a-frame-large` 存在。
+  - 在 `/root/group-shared/voiceprint` 7 层内未找到 `*syncnet*` 或 `*79999_iter*`；若在更深路径，需补绝对路径；
+  - `pe-a-frame-large`、`AV-HuBERT` 代码仓、`Nemotron-3 Diarization` ONNX（含 380M external data）存在。
 - **判定**：**D（资产声明与磁盘不一致）**。
-- **建议修正**：若权重已迁移到别的路径，补绝对路径；否则改为“待下载/可选”，不要把 SAJ 写成现成能力。
+- **建议修正**：若权重已迁移到别的路径，补绝对路径；否则改为“待下载/可选”，不要把 SAJ / SyncNet / BiSeNet 写成现成能力。
 
 ---
 
