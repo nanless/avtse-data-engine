@@ -7,8 +7,8 @@
 ## 一、2024–2026 长视频 AV-TSE 五大核心学术共识
 
 1. **真实自然混响与真值口径（`SLT 2026 REAL-TSE`, `ISCSLP 2026 Real-World AVSE`, `Fu et al. Mar 2026`, `RealSSA/Falcon Oct 2026`）**：
-   - `SLT 2026 REAL-TSE` 实证 `DNSMOS-OVRL` 与人类听感相关性近乎为零（`LCC +0.003`），评测必须切换至 **`DNSMOS-P808` + `UTMOSv2` + `ASR WER` + 声纹相似度**；
-   - `Fu et al. (Mar 2026)` 证明传统的 **50 ms 矩形硬截断早期反射同时损害听感与 ASR**；对于含自然混响的野生视频 AV-TSE，最物理自洽的范式是 **`preserve_full`（Separation-First：全程忠实保留目标房间声学，分离与去混响解耦）**。
+   - `SLT 2026 REAL-TSE` 实证 `DNSMOS-OVRL` 与人类 MOS 的相关性在 Track 1 仅 `LCC +0.003`（Overall `+0.165`），官方感知指标因此改用 **`DNSMOS-P808`**；完整评测口径为 **`TER` + `SpkSim` + `DNSMOS-P808` + `Target-Speaker Activity F1`**（不使用 `UTMOSv2`）。
+   - `Fu et al. (2026)` 发现：以包含早期反射（≤50 ms）的语音作为去混响训练目标，会同时降低听感与 ASR；把早期反射窗从 50 ms 降到 0 ms（时移消声目标）反而提升指标。该结论支持“去混响任务应慎用早期反射目标”，不直接支持 AV-TSE 的 `preserve_full`；本项目的 **`preserve_full`** 是独立工程选择（Separation-First：分离与去混响解耦），需单独论证。
 2. **目标缺席（TA）与真实对话时间轴（`ActiveExtract ICASSP 2024`, `USEF-TP CSL 2025`, `TS-VAP 2026`）**：
    - 训练需显式覆盖 `10%–35%` 整段 0% 目标发声样本（`Full-Utterance TA`）以及真实自然对话（`CANDOR` / `RoomReader` / `MISP`）中的闭嘴倾听、点头微笑与短促反馈。
 3. **锁定后长时遮挡抗性与注意力动量（`C2AV-TSE IEEE JSTSP 2025`, `MeMo IEEE TASLP 2026`, `ISCSLP 2026 Track 2`）**：
@@ -30,7 +30,7 @@
 ### 2. 云端超高性价比旗舰（仅用于黄金测试集双盲复核或低成本初筛）
 - **`Qwen3.8-Omni-Flash`（2026-09）**：1M 上下文，Daily-Omni **85.10%**，中英文声学事件极强，单价仅 ~$0.15/$0.47 per 1M tokens（10 秒视频约 0.5 分钱人民币）；
 - **`Gemini Decision 1`（2026-11）**：原生吃视频+音频、0 输出 token、单次 Prefill 并行判多达 1,000 道质检题输出校准概率（10 秒视频仅 ~$0.00035）；
-- **`Gemini 3.1 Pro / 3.8 Flash / Gemini 4 Hydrogen & Neon`（2026）**：视觉推理与说话人归因天花板（`AV-SpeakerBench 75.1%`），与 `WeMM-Video-9B` / `Qwen3.8-Omni-Flash` 组成双盲黄金测试集投票器。
+- **`Gemini 3.1 Pro / 3.8 Flash / Gemini 4 Hydrogen & Neon`（2026）**：视觉推理与说话人归因强项；AV-SpeakerBench 官方榜单可核对分数为 **Gemini 3 Pro (Thinking) 77.62%**、**Gemini 2.5 Pro (Thinking) 73.04%**（Gemini 3.1/3.8/4 未在官方榜单找到可核对分数）。与 `WeMM-Video-9B` / `Qwen3.8-Omni-Flash` 组成双盲黄金测试集投票器时，必须使用同一官方榜单口径，不得把不同 benchmark 的分数合并。
 
 ### 3. 2025–2026 专精音视频基础模型（替换手工启发式 + 评测）
 - **ASD**：`C³ASD`（ECCV 2026, 1.02M 抗遮挡抗噪）/`ROAM-ASD`（2026-09/10）/`LoCoNet+LASER` + 本机已有 `stable_syncnet16.onnx`；
