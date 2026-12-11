@@ -360,8 +360,8 @@
 | P1-1 REAL-TSE 指标 | **已修** | `3ffa8a2`；TER/SpkSim/P808/F1，删除 UTMOSv2 |
 | P1-2 10%–35% TA | **已修** | `2dd458d`；改为 10% 全段 TA + 段内 ~35% 静默 |
 | P1-3 AVF 9B/时间戳链 | **已修** | `2dd458d`；AVF 7B；时间戳链归 Audio Flamingo Next |
-| P1-4 本地 WeMM | **已修文档 + 已下载 + smoke** | `c393439` + 权重 20.98GB；5 个 shard SHA OK；Transformers 5.2 文本/视频音频 smoke 通过（21.22GB 显存）；vLLM 待部署 |
-| P1-5 Omni 原生视频/Decisions | **已修代码** | `c393439`；新增 `--media-mode`/`--sample-fps`/`--max-frames`，`video_url` 测试通过 |
+| P1-4 本地 WeMM | **已修文档 + 已下载 + server** | `c393439` + 权重 20.98GB；5 个 shard SHA OK；Transformers smoke 与 OpenAI-compatible server 均通过（20.98GB 显存）；vLLM 待部署 |
+| P1-5 Omni 原生视频/Decisions | **已修代码 + 端到端** | `c393439`；新增 `--media-mode`/`--sample-fps`/`--max-frames`；frames+audio 与 video_url 均经本地 WeMM server 跑通 |
 | P1-6 1.88s/13.7× | **已修数字** | `2dd458d`；逐条 `elapsed_ms` 中位 1.41s、均值 2.10s |
 | P1-7 ForcedAligner 32ms | **已修** | `2dd458d`；改为 80ms |
 | P1-8 SAM-Audio/SyncNet/BiSeNet | **已修文档 + 已下载 + ONNX + 双接入** | `c393439`；SAM large 14.86G / judge 6.14G；BiSeNet 接入 `visual.lip_occlusion_onnx`；StableSyncNet 接入 `visual.stable_syncnet_onnx`（默认关闭，256p 校准待做） |
@@ -399,3 +399,15 @@
 | `StableSyncNet` | HF `ByteDance/LatentSync-1.6` | 官方 `.pt` 1.61GB，SHA256 匹配；已导出 `stable_syncnet16.onnx`，ORT 跑通 |
 
 核验脚本：`scripts/audit_model_assets.py`。完整路径与许可见 `docs/reference/model_asset_manifest.md`，下载来源见 `docs/archive/model_download_2026_12.md`。
+
+---
+
+## 十、WeMM OpenAI-compatible server 端到端验证（2026-12-11）
+
+- 新增 `scripts/wemm_openai_server.py` + `scripts/run_wemm_server.sh`；持久 runtime 为 `.../wemm_runtime`（Transformers 5.2 / HF Hub 1.3 / torchcodec 0.10 / FFmpeg 8）。
+- 服务端点：`http://127.0.0.1:8010/v1/chat/completions`；`/health` 与 `/v1/models` 正常。
+- 峰值 CUDA：**20.98GB**；文本请求约 2.8s。
+- `avtse-omni-audit --media-mode frames_plus_audio`：1 条 BORDERLINE，`admit_as_clean_target=true`、`confidence=0.95`、`raw_error=null`。
+- `avtse-omni-audit --media-mode video_url`：同一条，`admit_as_clean_target=true`、`confidence=0.95`、`raw_error=null`。
+- 限制：单进程 `MODEL_LOCK`、最多 8 帧、仅 base64 data URI、不支持 streaming/tools/并发批处理；生产并发仍建议 patched vLLM。
+- 运行说明与限制见 `docs/reference/wemm_runtime.md`。

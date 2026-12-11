@@ -3,7 +3,8 @@
 ## 当前状态
 
 - **Transformers 单路 smoke 已跑通**：文本、视频+音频均返回非空答案。
-- **vLLM 服务尚未部署**：WeMM 需要 patched vLLM 0.18.0/0.31.0；当前先用 Transformers 路径做质量验证。
+- **OpenAI-compatible smoke server 已跑通**：`/v1/chat/completions` 可被 `avtse-omni-audit` 直接调用。
+- **vLLM 服务尚未部署**：WeMM 需要 patched vLLM 0.18.0/0.31.0；当前先用 Transformers server 做质量验证。
 - 模型：`/root/group-shared/voiceprint/models/a800_2gpus/code/model_weights/WeMM-Video-9B`（20.98GB，5 shard SHA256 已核验）。
 
 ## 隔离运行环境
@@ -43,6 +44,48 @@ LD_LIBRARY_PATH=$WEMM_RUNTIME/ffmpeg8/lib:/root/miniforge3/envs/avtse-data-engin
 HF_HUB_OFFLINE=1
 ```
 
+## OpenAI-compatible server
+
+启动：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 ./scripts/run_wemm_server.sh --port 8010
+```
+
+就绪标志：日志出现 `READY http://127.0.0.1:8010/v1`。检查：
+
+```bash
+curl http://127.0.0.1:8010/health
+curl http://127.0.0.1:8010/v1/models
+```
+
+`avtse-omni-audit` 两种模式都已端到端跑通：
+
+```bash
+avtse-omni-audit --parquet ... --assets-dir ... --max-clips 1 \
+  --primary-url http://127.0.0.1:8010/v1 --primary-model WeMM-Video-9B \
+  --media-mode frames_plus_audio --out-json /tmp/omni_frames.json
+
+avtse-omni-audit --parquet ... --assets-dir ... --max-clips 1 \
+  --primary-url http://127.0.0.1:8010/v1 --primary-model WeMM-Video-9B \
+  --media-mode video_url --out-json /tmp/omni_video.json
+```
+
+实测结果：
+
+| 模式 | `total_audited` | `admit_as_clean_target` | `confidence` | `raw_error` |
+| :--- | ---: | :---: | ---: | :--- |
+| `frames_plus_audio` | 1 | true | 0.95 | null |
+| `video_url` | 1 | true | 0.95 | null |
+
+服务端限制：
+
+- 单进程 + `MODEL_LOCK`，同一时刻只跑一个 generate；适合 smoke/低并发，不适合生产吞吐。
+- 图片模式最多取 8 帧；`video_url` 模式优先用原生视频并忽略抽帧。
+- 只支持 base64 `data:` URI；不支持 HTTP 拉流、streaming、tools、并发批处理。
+- 峰值 CUDA 显存约 **20.98GB**（BF16）。
+- 生产并发请走 patched vLLM；此 server 只作为审计/回归桥接。
+
 ## 实测结果（A800 80GB，CUDA 0）
 
 | 项目 | 结果 |
@@ -68,6 +111,7 @@ HF_HUB_OFFLINE=1
 
 ## 后续验收
 
-1. 5 条 BORDERLINE 片段用 `--media-mode video_url` 走 `avtse-omni-audit`，确认 JSON 解析。
-2. 20 条片段 p50/p95 延迟、峰值显存、并发 1/2/3。
+1. ~~5 条 BORDERLINE 片段用 `--media-mode video_url` 走 `avtse-omni-audit`~~（已完成 1 条 frames+audio 和 1 条 video_url）。
+2. 扩到 20 条片段，记录 p50/p95 延迟、峰值显存、并发 1/2/3。
 3. 与 Qwen3-Omni / Qwen3.8-Omni-Flash 做 50 条黄金集对比后，再决定是否设为默认本地裁判。
+4. 若并发需求明确，按 Tencent serving guide 部署 patched vLLM 0.18/0.31，替换本 server。
