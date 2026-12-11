@@ -16,7 +16,8 @@ from avtse_curator.dataset import (
     LongFormAVTSEDataset,
     ThreeLayerNoiseBank,
     collate_avtse_batch,
-    load_curated_asset_pool,
+    discover_default_natural_noise_dirs,
+    load_curated_asset_bundle,
 )
 from avtse_curator.losses import (
     InferenceSilenceGateAndMemoryAnchor,
@@ -24,19 +25,21 @@ from avtse_curator.losses import (
 )
 from avtse_curator.visual import DualStreamFaceLipFusionBridge
 
-# 1. 加载配置与离线提纯素材（自动校验 is_clean_target==True，完整读取 C50 与真实遮挡！）
+# 1. 加载配置与离线提纯素材（自动校验 is_clean_target==True，完整读取 C50、真实遮挡与静默/动嘴负例）
 cfg = load_config("configs/dev_a800_2gpus.yaml")
-clean_pool, silent_by_spk = load_curated_asset_pool("outputs/curated_train/assets")
+clean_pool, silent_by_spk, hard_motion_by_spk = load_curated_asset_bundle(
+    "outputs/curated_train/assets"
+)
 
-# 2. （强烈推荐）接入本机真实实测 RIR 库与三层真实噪声库（严格使用 split="train" 防泄漏）
+# 2. （强烈推荐）接入本机真实实测 RIR 库与三层真实自然噪声库（严格使用 split="train" 防泄漏）
+#    `discover_default_natural_noise_dirs()` 自动接入 WHAM!/CHiME-4/DEMAND/QUT/自录白名单/MUSAN 纯器乐，
+#    并经过 80Hz 高通 + 6 维声学门控，彻底剔除刺耳警笛/尖啸/爆音/漏网人声。
 rir_bank = HybridRIRBank(
     "/root/group-shared/voiceprint/data/noise/rirs_noises/RIRS_NOISES",
     split="train",
 )
 noise_bank = ThreeLayerNoiseBank(
-    ambient_dirs=["/root/group-shared/voiceprint/data/noise/DNS5_noise_fullband_vad_filtered"],
-    burst_dirs=["/root/group-shared/voiceprint/data/noise/AudioSet_balanced_nohuman"],
-    music_dirs=["/root/group-shared/voiceprint/data/noise/musan/musan/music"],
+    **discover_default_natural_noise_dirs("/root/group-shared/voiceprint/data/noise"),
     split="train",
 )
 
@@ -44,6 +47,7 @@ noise_bank = ThreeLayerNoiseBank(
 train_ds = LongFormAVTSEDataset(
     clean_pool,
     silent_face_by_speaker=silent_by_spk,
+    silent_hard_motion_by_speaker=hard_motion_by_spk,
     rir_bank=rir_bank,
     noise_bank=noise_bank,
     mix_cfg=cfg.get("dynamic_mixing"),

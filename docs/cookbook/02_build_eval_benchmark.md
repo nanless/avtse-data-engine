@@ -38,24 +38,24 @@ print("已从训练集自动隔离的潜在泄漏片段数:", len(audit["quarant
 avtse-build-benchmark \
   --assets-dir outputs/curated_test/assets \
   --rir-root /root/group-shared/voiceprint/data/noise/rirs_noises/RIRS_NOISES \
-  --ambient-noise-dir /root/group-shared/voiceprint/data/noise/DNS5_noise_fullband_vad_filtered \
-  --burst-noise-dir /root/group-shared/voiceprint/data/noise/AudioSet_balanced_nohuman \
-  --music-dir /root/group-shared/voiceprint/data/noise/musan/musan/music \
+  --noise-root /root/group-shared/voiceprint/data/noise \
   --scale 0.1 \
   --seed 202601 \
   --out-dir outputs/benchmarks/avtse_bench_v1
 ```
 
+`--noise-root` 会自动发现并分层采样服务器上最干净的真实环境声库（`WHAM!` 真实咖啡馆/酒吧、`CHiME-4` 咖啡/街景/公交、`DEMAND` 净场景、`QUT-NOISE`、`OpenSLR28` 实测房间底噪、白名单日常键盘/关门/脚步自录声、`MUSAN` 纯器乐轻音乐），并经过 80Hz 高通 + 6 维声学体检门控（自动剔除刺耳警笛/尖啸/爆音/漏网人声）。
+
 它会确定性地固化出 **6 个专门挑刺的压测分桶**（`PCM_24` 无损静音底噪，两次构建 SHA-256 比特完全一致）：
 
 | 分桶代号 | 专门考模型什么本事？ |
 | :--- | :--- |
-| **`A1_standard_4state`** | 综合主榜：标准 4 态对话（`SS/SQ/QS/QQ`）+ 自然房间混响保留 |
-| **`A2_zero_target_silence`** | **绝对静音考卷（0% 主角说话）**：专门抓“爱漏音、关不掉话筒”的模型 |
+| **`A1_standard_4state`** | 综合主榜：书房/客厅/办公室自然多人对话（`SS/SQ/QS/QQ`）+ 自然房间混响保留 + 多句零复读 |
+| **`A2_zero_target_silence`** | **绝对静音考卷（0% 主角说话）**：主角全程闭嘴，旁人持续自然交谈，专门抓“爱漏音、关不掉话筒”的模型 |
 | **`A3_post_lock_occlusion`** | **锁定后挡嘴考卷**：前段露脸锁定后，分别考 `0.6–2s`、`2–5s`、`5–10s+` 三档遮挡是否掉链子 |
-| **`A4_strong_natural_reverb`** | **大房间强回音考卷（`RT60 0.4–0.85s`）**：检验模型是否忠实保留自然混响、不产生金属去混响怪声 |
-| **`A5_hard_neg_lip_motion`** | **假动嘴地狱考卷**：大量 `QS` 区间主角张嘴但不发声 + 旁人声音更响（`-10~0 dB SIR`） |
-| **`A6_wild_compound_stress`** | **野外复合考卷**：2~3 人抢话 + BGM + 视频压缩模糊暗光 + `±120ms` 音画微错位 |
+| **`A4_strong_natural_reverb`** | **大房间/咖啡馆强回音考卷（`RT60 0.45–0.85s`）**：检验模型是否忠实保留自然混响、不产生金属去混响怪声 |
+| **`A5_hard_neg_lip_motion`** | **假动嘴地狱考卷**：大量 `QS` 区间主角张嘴但不发声 + 旁人声音更响（`-10~0 dB SIR`），`QQ` 冷场严格闭嘴 |
+| **`A6_wild_compound_stress`** | **野外复合考卷**：2~3 人自然抢话 + 同室真实器乐 BGM + H.264 压缩模糊暗光 + 遮挡 + 音画微错位 |
 
 ---
 

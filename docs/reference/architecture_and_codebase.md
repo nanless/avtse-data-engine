@@ -46,7 +46,7 @@ avtse-data-engine/
 │   ├── dataset/
 │   │   ├── rir_acoustics.py                   # 3D 鞋盒同室 RIR、unit full/early 归一化与 C50->RT60 反推
 │   │   ├── rir_bank.py                        # 房间隔离 OpenSLR28 实测 RIR 库（RealMeasuredRIRBank）与 HybridRIRBank
-│   │   ├── noise_bank.py                      # 划分隔离三层真实噪声库（DNS5 稳态 + AudioSet 突发 + MUSAN BGM）
+│   │   ├── noise_bank.py                      # 声学门控三层真实自然噪声（WHAM!/CHiME-4/DEMAND/QUT/自录白名单 + MUSAN 纯器乐），同室空间化
 │   │   ├── visual_augment.py                  # 对称乒乓（修 K=2）、闭嘴微动、同步标签移位与规范遮挡事件（含 blackout/freeze）
 │   │   ├── visual_degradation.py              # 真实视频退化（JPEG/低分/暗光/模糊/微抖）& RGBA 透明抠图遮挡库
 │   │   └── longform_mixer.py                  # LongFormAVTSEDataset（四态预算+preserve_full+过渡领+set_epoch）& load_curated_asset_pool

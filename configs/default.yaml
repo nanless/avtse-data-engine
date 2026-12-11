@@ -146,6 +146,9 @@ dynamic_mixing:
   video_degradation_prob: 0.15   # Training-time compound H.264/blur/low-light matching Track A6!
   prefer_non_repeating_targets: true   # Prioritize multi-utterance speakers as long-form targets (0 sentence loops!)
   min_target_unique_ratio: 0.85        # Require >=85% unique speech vs active budget before wrapping clip deck
+  use_acoustic_scenes: true            # Joint physical acoustic scene sampling (room/RT60/noise/BGM cohere!)
+  allowed_scenes: [quiet_study, home_living, open_office, cafe_bistro, street_transit, reverb_hall, nearfield_dry]
+  allow_vocal_bgm: false               # false = strictly pure instrumental BGM (MUSAN ANNOTATIONS vocal==N)
   rir:
     enabled: true
     reverb_target_policy: "preserve_full"  # "preserve_full" (unified natural reverb) | "dereverb_50ms" (ablation)

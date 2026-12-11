@@ -20,7 +20,7 @@
 - **大规模野生底池**：`AVSpeech`（`2.4T` 161 卷 `.tar`）、`VoxCeleb2`（`1.3T` + 热盘 `622G`）、`LRS2/LRS3/MuAViC`（`464G`）、`Chinese-Lips / Mandarin-AVSR`（`134G`）；
 - **自然多方对话（强烈优先接入！）**：**`CANDOR`（`887G`，166 个 `.zip` 1,656 场独立双轨对话）**、**`RoomReader`（`160G`，30 场多方会议）**、**`MISP`（`184G`，远场客厅/会议）**；
 - **真实世界测试基准**：`RealSSA`（`80G`，含 `faces/mouth/transcripts/metadata.jsonl`）、`Real-World-AVSE`（`8.8G`）、`UniTalk-ASD`（`101G`）、`AVCocktail`（`39G`）；
-- **真实 RIR 与三层噪声库**（`/root/group-shared/voiceprint/data/noise/`）：`OpenSLR28 RIRS_NOISES`（`1.8G`，325 条带 `room_id` 实测 RIR）、`DNS5_noise_fullband_vad_filtered`（`57G`）、`AudioSet_balanced_nohuman`（`19G`）+ `audioset_strong`（`631G`）、`musan/music`（`11G`）、`wham-noise`（`37G`）、`DEMAND-noise`（`6.7G`）。
+- **真实 RIR 与三层自然噪声库**（`/root/group-shared/voiceprint/data/noise/`）：`OpenSLR28 RIRS_NOISES`（325 条带 `room_id` 实测 RIR）、`wham-noise`（2.8 万真实咖啡馆/酒吧）、`chime4noise`（50 小时咖啡/街景/公交）、`DEMAND-noise`（净场景）、`QUT-noise`、`manually_recorded_noises`（白名单日常事件）、`freesound_downloaded_noises`（白名单事件）、`musan/music`（仅 `ANNOTATIONS vocal==N` 纯器乐）。`DNS5`/`AudioSet` 因含大量警笛/尖啸/人声，默认不再作为主噪声源。
 
 ### 2. 已下载强力模型权重
 - 现行提纯核心：`Nemotron-3 Diarization`、`ReDimNet2-Plus`、`Brouhaha`、`DNSMOS`、`InsightFace buffalo_l`；
