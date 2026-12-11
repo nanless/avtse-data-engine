@@ -88,7 +88,7 @@
 | `dynamic_mixing.full_ta_episode_prob` | `0.10` | 整段 0% 目标发声（100% TA）纯静音压测序列生成概率 |
 | `dynamic_mixing.interferer_count_probs` | `[0.10, 0.65, 0.20, 0.05]` | `0 / 1 / 2 / 3` 路干扰说话人采样概率 |
 | `dynamic_mixing.{sir_db_range, snr_db_range}` | `[-10.0, 15.0]` / `[-5.0, 20.0]` | 干信比与信噪比随机范围（dB） |
-| `dynamic_mixing.{qs_hard_lip_motion_prob, av_jitter_prob, av_jitter_max_frames, piecewise_freeze_prob, post_lock_occlusion_prob, video_degradation_prob, prefer_non_repeating_targets, min_target_unique_ratio}` | `0.20, 0.20, 2, 0.05, 0.65, 0.15, true, 0.85` | 仅限 QS 硬负例唇动、音画微失步、锁定后短冻帧、锁定后遮挡、视频退化、以及长序列优先选多句非重复主角策略 |
+| `dynamic_mixing.{qs_hard_lip_motion_prob, av_jitter_prob, av_jitter_max_frames, piecewise_freeze_prob, post_lock_occlusion_prob, video_degradation_prob, prefer_non_repeating_targets, min_target_unique_ratio}` | `0.20, 0.20, 2, 0.05, 0.65, 0.15, true, 1.0` | 仅限 QS 硬负例唇动、音画微失步、锁定后短冻帧、锁定后遮挡、视频退化、优先多句非重复主角与严格 100% 独特语音预算 |
 | `dynamic_mixing.{use_acoustic_scenes, allowed_scenes, allow_vocal_bgm}` | `true, [quiet_study ... nearfield_dry], false` | 联合物理声学场景采样开关、允许场景列表（房间/RT60/干扰人数/SIR/SNR/环境噪/BGM 联合自洽）与是否允许含人声 BGM（默认仅纯器乐） |
 | `dynamic_mixing.{burst_prob, bgm_prob}`（可选覆盖） | 不设则用场景默认 | 可显式覆盖所有场景的日常突发声 / 背景音乐概率（Track A6 压测等使用） |
 | `dynamic_mixing.rir.{enabled, reverb_target_policy, reverb_tail_collar_sec, rt60_range_s, early_reflection_ms, natural_reverb_c50_guard_db}` | `true, "preserve_full", 0.24, [0.15, 0.70], 50.0, 15.0` | 同室 RIR 开关、统一保留自然混响策略、停口余音领、RT60 范围、早期反射参考与防双重混响 C50 门槛 |

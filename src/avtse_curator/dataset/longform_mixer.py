@@ -848,7 +848,7 @@ class LongFormAVTSEDataset(Dataset):
 
         req_unocc = bool(self.cfg.get("require_unoccluded_target", False))
         prefer_no_rep = bool(self.cfg.get("prefer_non_repeating_targets", True))
-        min_uniq_ratio = float(self.cfg.get("min_target_unique_ratio", 0.85))
+        min_uniq_ratio = float(self.cfg.get("min_target_unique_ratio", 1.0))
 
         def _eligible_clips(g: str) -> list[int]:
             cis = self.by_speaker[g]
@@ -866,14 +866,16 @@ class LongFormAVTSEDataset(Dataset):
         base_order = list(self._eval_speaker_order if self.mode == "eval_deterministic" else self.speaker_groups)
         cand_groups = [g for g in base_order if len(_eligible_clips(g)) > 0] or list(base_order)
         if prefer_no_rep and (not is_full_ta):
-            need_uniq_f = int(round(active_budget * min_uniq_ratio))
+            # Strictly require >=100% unique speech for the target budget so the deck NEVER wraps mid-episode!
+            need_uniq_f = int(round(active_budget * max(1.0, min_uniq_ratio)))
             rich_full = [g for g in cand_groups if _unique_frames_for(g) >= need_uniq_f]
             if rich_full:
                 cand_groups = rich_full
             else:
-                rich_multi = [g for g in cand_groups if len(_eligible_clips(g)) >= 2]
-                if rich_multi:
-                    cand_groups = rich_multi
+                # No speaker can fully cover budget: keep only the richest speakers (top unique duration)
+                ranked = sorted(cand_groups, key=lambda g: -_unique_frames_for(g))
+                best_u = max(1, _unique_frames_for(ranked[0]))
+                cand_groups = [g for g in ranked if _unique_frames_for(g) >= int(0.90 * best_u)] or ranked[:1]
 
         if self.mode == "eval_deterministic":
             tar_grp = cand_groups[int(index) % len(cand_groups)]
@@ -891,7 +893,9 @@ class LongFormAVTSEDataset(Dataset):
             by_sess.setdefault(sid, []).append(ci)
         if len(by_sess) > 1:
             best_sid = max(by_sess.keys(), key=lambda s: sum(int(self.clean_pool[c].face_rgb.shape[0]) for c in by_sess[s]))
-            if sum(int(self.clean_pool[c].face_rgb.shape[0]) for c in by_sess[best_sid]) >= int(0.8 * active_budget):
+            # Only lock onto a single session when that session ALONE can fully cover the target budget;
+            # otherwise keep all sessions so long episodes never wrap/repeat a short session!
+            if sum(int(self.clean_pool[c].face_rgb.shape[0]) for c in by_sess[best_sid]) >= int(active_budget):
                 tar_indices = list(by_sess[best_sid])
 
         anchor_item = self.clean_pool[tar_indices[0]]
