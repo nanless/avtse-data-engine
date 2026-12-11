@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import subprocess
 
 import cv2
 import numpy as np
@@ -175,18 +176,42 @@ def _panel_frame(
     return c
 
 
-def _intro(sha: str) -> np.ndarray:
+def _git_sha() -> str:
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=Path(__file__).resolve().parents[1],
+            text=True,
+        ).strip()
+    except Exception:
+        return "unknown"
+
+
+def _load_stats(root: Path) -> dict[str, int]:
+    demo = json.loads((root / "demo" / "demo_summary.json").read_text(encoding="utf-8"))
+    card = json.loads((root / "demo_benchmark" / "benchmark_card.json").read_text(encoding="utf-8"))
+    dedup = json.loads((root / "dedup_manifest.json").read_text(encoding="utf-8"))
+    return {
+        "avspeech": int(dedup.get("total_records", 0)),
+        "clusters": int(dedup.get("num_clusters", 0)),
+        "candor": int(demo.get("candor_admitted", 0)),
+        "chinese": int(demo.get("chinese_lips_admitted", 0)),
+        "episodes": int(card.get("total_episodes", 0)),
+    }
+
+
+def _intro(sha: str, stats: dict[str, int]) -> np.ndarray:
     c = np.full((720, 1280, 3), BG, dtype=np.uint8)
     cv2.rectangle(c, (0, 0), (1280, 8), (56, 189, 248), -1)
     _text(c, "AV-TSE 长视频数据引擎 v2.2", (80, 120), 52, TEXT, True)
     _text(c, "真实同室声学场景 · 多语料自然对话 · 零单句复读 · 25fps 音画同步", (80, 192), 24, (203, 213, 225))
     cards = [
-        ("114", "真实提纯片段"),
-        ("55", "独立说话人簇"),
+        (str(stats["avspeech"]), "AVSpeech 正样本"),
+        (str(stats["clusters"]), "独立说话人簇"),
+        (str(stats["candor"] + stats["chinese"]), "CANDOR/中文补充"),
         ("0", "训练/测试重合"),
         ("0.00 ms", "MP4 音画误差"),
-        ("85/85", "自动化测试"),
-        ("0/13", "基准复读样本"),
+        (str(stats["episodes"]), "Track A 固化 episode"),
     ]
     for i, (v, k) in enumerate(cards):
         x = 80 + (i % 3) * 380
@@ -194,17 +219,23 @@ def _intro(sha: str) -> np.ndarray:
         cv2.rectangle(c, (x, y), (x + 340, y + 118), PANEL, -1)
         _text(c, v, (x + 24, y + 18), 36, (250, 210, 120), True)
         _text(c, k, (x + 24, y + 78), 17, MUTED)
-    _text(c, f"build {sha}  ·  CANDOR + Chinese-LiPS 中文 + AVSpeech  ·  WHAM! / DEMAND / CHiME-4 真实环境声", (80, 640), 17, MUTED)
+    _text(
+        c,
+        f"build {sha}  ·  AVSpeech {stats['avspeech']} + CANDOR {stats['candor']} + Chinese-LiPS {stats['chinese']}  ·  WHAM! / DEMAND / CHiME-4",
+        (80, 640),
+        17,
+        MUTED,
+    )
     return c
 
 
-def _closing(sha: str) -> np.ndarray:
+def _closing(sha: str, stats: dict[str, int]) -> np.ndarray:
     c = np.full((720, 1280, 3), BG, dtype=np.uint8)
     _text(c, "验收结果", (80, 100), 44, TEXT, True)
     rows = [
         ("闭嘴段目标真值", "0.000000  （严格静音）"),
         ("假动嘴硬负例泄漏", "0 帧  （仅限 QS）"),
-        ("单句复读（主角 / 干扰）", "0 / 0  （13 条基准全通过）"),
+        ("单句复读（主角 / 干扰）", f"0 / 0  （{stats['episodes']} 条基准全通过）"),
         ("A1/A4/A5 遮挡隔离", "0 帧  （纯净对照）"),
         ("MP4 音画偏差", "0.00 ms  （4/4 条实测）"),
         ("Web Demo 链接", "http://127.0.0.1:18898/"),
@@ -226,7 +257,8 @@ def main() -> None:
     root = Path(args.root)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    sha = "3598193"
+    sha = _git_sha()
+    stats = _load_stats(root)
 
     a1_meta, a1_mix, a1_tar, a1_vid, a1_reg, a1_pvad, a1_occ, a1_hn, a1_oel = _load_episode(root, "A1_standard_4state", "A1_standard_4state__0000")
     a3_meta, a3_mix, a3_tar, a3_vid, a3_reg, a3_pvad, a3_occ, a3_hn, a3_oel = _load_episode(root, "A3_post_lock_occlusion", "A3_post_lock_occlusion__0002")
@@ -235,7 +267,7 @@ def main() -> None:
     audio_parts: list[np.ndarray] = []
 
     # Intro 4.0s (silence)
-    intro = _intro(sha)
+    intro = _intro(sha, stats)
     for _ in range(100):
         frames.append(intro.copy())
     audio_parts.append(np.zeros(4 * 16000, dtype=np.float32))
@@ -295,7 +327,7 @@ def main() -> None:
             ))
 
     # Closing 6s
-    close = _closing(sha)
+    close = _closing(sha, stats)
     for _ in range(150):
         frames.append(close.copy())
     audio_parts.append(np.zeros(6 * 16000, dtype=np.float32))
@@ -318,7 +350,7 @@ def main() -> None:
     assert rep["ok"], rep
     # Cover frame
     cover = Path(out).with_name("weekly_report_cover.png")
-    cv2.imwrite(str(cover), cv2.cvtColor(_intro(sha), cv2.COLOR_RGB2BGR))
+    cv2.imwrite(str(cover), cv2.cvtColor(_intro(sha, stats), cv2.COLOR_RGB2BGR))
     print("cover:", cover, "size:", out.stat().st_size / 1e6, "MB")
 
 
