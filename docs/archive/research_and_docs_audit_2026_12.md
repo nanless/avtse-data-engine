@@ -360,11 +360,11 @@
 | P1-1 REAL-TSE 指标 | **已修** | `3ffa8a2`；TER/SpkSim/P808/F1，删除 UTMOSv2 |
 | P1-2 10%–35% TA | **已修** | `2dd458d`；改为 10% 全段 TA + 段内 ~35% 静默 |
 | P1-3 AVF 9B/时间戳链 | **已修** | `2dd458d`；AVF 7B；时间戳链归 Audio Flamingo Next |
-| P1-4 本地 WeMM | **已修文档** | `c393439`；WeMM 标可选/待下载，本地默认 Qwen3-Omni |
+| P1-4 本地 WeMM | **已修文档 + 已下载** | `c393439` + 权重 20.98GB；GitCode LFS；5 个 shard SHA OK；服务需 patched vLLM |
 | P1-5 Omni 原生视频/Decisions | **已修代码** | `c393439`；新增 `--media-mode`/`--sample-fps`/`--max-frames`，`video_url` 测试通过 |
 | P1-6 1.88s/13.7× | **已修数字** | `2dd458d`；逐条 `elapsed_ms` 中位 1.41s、均值 2.10s |
 | P1-7 ForcedAligner 32ms | **已修** | `2dd458d`；改为 80ms |
-| P1-8 SAM-Audio/SyncNet/BiSeNet | **已修文档** | `c393439`；新增 `docs/reference/model_asset_manifest.md`，缺失资产标待核验 |
+| P1-8 SAM-Audio/SyncNet/BiSeNet | **已修文档 + 已下载** | `c393439`；SAM large 14.86G / judge 6.14G；BiSeNet `.pth` + ONNX；StableSyncNet `.pt` 1.61G（下载中） |
 | P2-1 厂商自报标注 | **已修** | `2dd458d`；WeMM/Qwen3.8/Nemotron/SAM 3.1/Nemotron-Diar 等加标签 |
 | P2-2 数据数量口径 | **已修** | `2dd458d`；OpenSLR28/Chinese-LiPS/RoomReader 口径 |
 | P2-3 114 口径 | **已修** | `052e90f`；周报改为 AVSpeech 114 + CANDOR 69 + Chinese-LiPS 11 |
@@ -384,3 +384,18 @@
 - 周报视频：**43.222 s、1280×720、25 fps、H.264/AAC、4,042,375 B、0.00 ms**。
 - Demo portal：4/4 MP4 `lag_ms=0.0`；4 个 HTML 的本地引用 0 缺失；`http://127.0.0.1:18898/` 与 weekly MP4 均 200。
 - 剩余非阻塞项：`20.8 ms` 早退仍无逐条归档；`avtse-omni-audit` 仍只输出 JSON（未做 Parquet 写回）；benchmark 数据冻结在 `3598193`，周报/portal 代码为 `052e90f`。
+
+---
+
+## 九、缺失权重补下与核验（2026-12-11）
+
+| 资产 | 来源 | 结果 |
+| :--- | :--- | :--- |
+| `WeMM-Video-9B` 5 shards | GitCode `tencent_hunyuan/WeMM-Video-9B` LFS | 20.98GB；5 个 shard SHA256 全部 OK；仅 `README.md` 因镜像文本差异未通过 |
+| `SAM-Audio large` | ModelScope `facebook/sam-audio-large`（Meta 官方组织镜像） | 14.86GB；`checkpoint.pt` 大小 14,861,356,211 B |
+| `SAM-Audio judge` | ModelScope `facebook/sam-audio-judge` | 6.14GB；`model.safetensors` 大小 6,135,257,784 B |
+| `FireRedVAD` | HF `FireRedTeam/FireRedVAD` | VAD / Stream-VAD / AED 三套权重 |
+| `BiSeNet` | HF `ManyOtherFunctions/face-parse-bisent` | `.pth` SHA256 `468e13...` OK；已导出 `bisenet_face_parsing.onnx`，ORT 跑通 |
+| `StableSyncNet` | HF `ByteDance/LatentSync-1.6` | 官方 `.pt` 1.61GB 下载中；HF 镜像较慢，curl 续传 |
+
+核验脚本：`scripts/audit_model_assets.py`。完整路径与许可见 `docs/reference/model_asset_manifest.md`，下载来源见 `docs/archive/model_download_2026_12.md`。

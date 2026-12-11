@@ -23,7 +23,7 @@
 ## 二、2026 年 12 月最新最强原生音视频 Omni 大模型与专精基础模型选型矩阵
 
 ### 1. 开源原生音视频 Omni（`2×A800 80GB` 私有化部署主力）
-- **🥇 `Tencent WeMM-Video-9B / 35B-A3B`（2026-11, `arXiv:2611.26409`）**：砍掉冗余 TTS 专攻音视频理解与 Thinking 推理；`9B` BF16 权重约 **20.98 GB**（“单卡 2–3 路”为估算），**厂商自报** `Daily-Omni 83.6%`、`WorldSense 63.4%`、`AV-SpeakerBench 71.1%`、`SVHalluc 86.8%`（比旧代 `Qwen3-Omni-30B` 高 +21 分）。**本机尚未落盘 WeMM 权重；当前本地默认可先用已下载的 `Qwen3-Omni-30B-A3B-Instruct`，WeMM 作为待下载/可选主力。**
+- **🥇 `Tencent WeMM-Video-9B / 35B-A3B`（2026-11, `arXiv:2611.26409`）**：砍掉冗余 TTS 专攻音视频理解与 Thinking 推理；`9B` BF16 权重约 **20.98 GB**（“单卡 2–3 路”为估算），**厂商自报** `Daily-Omni 83.6%`、`WorldSense 63.4%`、`AV-SpeakerBench 71.1%`、`SVHalluc 86.8%`（比旧代 `Qwen3-Omni-30B` 高 +21 分）。**本机已落盘 WeMM 20.98GB（GitCode Tencent-Hunyuan LFS，5 个 shard SHA OK）；服务端仍需 patched vLLM 0.18.0/0.31.0，当前本地默认仍可先用 `Qwen3-Omni-30B-A3B-Instruct`。**
 - **🥈 `HumanOmni-Speaker (3B)`（ECCV 2026）**：原生 **25 fps** Visual Delta Encoder（6 tokens/帧），不丢唇动微表情，专攻非发声假唇动（微笑/咀嚼）与多人归属（定位漏检仅 `0.8%`）。
 - **🥉 高吞吐 / 超长 / 现成备选**：`NVIDIA Nemotron 3 Nano Omni 30B-A3B`（2026-04-28，官方称最高 9× 吞吐、256K context；“3×–9×”“5 小时会议”为厂商/二手口径）、`MiniCPM-o 4.5 (9B)`（最高 10 fps）、`video-SALMONN 2 Pro (4B/8B/32B)`（厂商自报描述能力）、`NVIDIA Audio-Visual Flamingo (7B)`（Qwen2.5-7B backbone，非商业许可；时间戳链属于 Audio Flamingo Next，不是 AVF）、以及本机已下载的 **`Qwen3-Omni-30B-A3B-Instruct` (66G)**（过渡期零下载即刻可用）。
 
@@ -33,6 +33,6 @@
 - **`Gemini 3.1 Pro / 3.8 Flash / Gemini 4 Hydrogen & Neon`（2026）**：视觉推理与说话人归因强项；AV-SpeakerBench 官方榜单可核对分数为 **Gemini 3 Pro (Thinking) 77.62%**、**Gemini 2.5 Pro (Thinking) 73.04%**（Gemini 3.1/3.8/4 未在官方榜单找到可核对分数）。与 `WeMM-Video-9B` / `Qwen3.8-Omni-Flash` 组成双盲黄金测试集投票器时，必须使用同一官方榜单口径，不得把不同 benchmark 的分数合并。
 
 ### 3. 2025–2026 专精音视频基础模型（替换手工启发式 + 评测）
-- **ASD**：`C³ASD`（ECCV 2026, 1.02M，论文自报 clean mAP 93.8、抗遮挡抗噪）/`ROAM-ASD`（2026-09，论文自报 AVA 96.5、WASD 98.8）/`LoCoNet+LASER`；`stable_syncnet16.onnx` 路径待资产清单核验。
-- **真实遮挡分割与素材建库**：`Meta SAM 3.1 Object Multiplex`（2026-03，官方 16 objects/32 fps/128 objects ~7×；“4 GB FP16”为二手评测口径，非 Meta 官方数字）用于文本提示自动追踪 `hand/microphone/cup/mask`；`BiSeNet` 人脸解析路径待资产清单核验。
-- **VAD / 日志 / 伴奏 / 无参考评测**：本机已有 `Nemotron-3 Diarization`（VoiceArena **initial** 榜单 14.72% DER，厂商自报/结果可能变化）、`FireRedVAD`（Speech/Singing/Music AED）、`Qwen3-ASR-1.7B + Qwen3-ForcedAligner-0.6B`（**80 ms** 词级时间戳）、以及 `Meta SAM-Audio` + `SAM-Audio Judge (SAJ)`（**权重待核验/待下载**；仅作只读残差探针与真实测试集无参考感知打分，**严禁覆写训练真值 `.target.wav`**！）。
+- **ASD**：`C³ASD`（ECCV 2026, 1.02M，论文自报 clean mAP 93.8、抗遮挡抗噪）/`ROAM-ASD`（2026-09，论文自报 AVA 96.5、WASD 98.8）/`LoCoNet+LASER`；官方 `stable_syncnet.pt` 1.61GB 下载中（HF 镜像较慢），`stable_syncnet16.onnx` 待导出。
+- **真实遮挡分割与素材建库**：`Meta SAM 3.1 Object Multiplex`（2026-03，官方 16 objects/32 fps/128 objects ~7×；“4 GB FP16”为二手评测口径，非 Meta 官方数字）用于文本提示自动追踪 `hand/microphone/cup/mask`；`BiSeNet 79999_iter.pth` 已下载并导出 `bisenet_face_parsing.onnx`，ONNX Runtime 已跑通。
+- **VAD / 日志 / 伴奏 / 无参考评测**：本机已有 `Nemotron-3 Diarization`（VoiceArena **initial** 榜单 14.72% DER，厂商自报/结果可能变化）、`FireRedVAD`（Speech/Singing/Music AED）、`Qwen3-ASR-1.7B + Qwen3-ForcedAligner-0.6B`（**80 ms** 词级时间戳）、以及 `Meta SAM-Audio` + `SAM-Audio Judge (SAJ)`（**权重已下载：large 14.86GB / judge 6.14GB；推理代码待接入**；仅作只读残差探针与真实测试集无参考感知打分，**严禁覆写训练真值 `.target.wav`**！）。
