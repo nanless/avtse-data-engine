@@ -360,7 +360,7 @@
 | P1-1 REAL-TSE 指标 | **已修** | `3ffa8a2`；TER/SpkSim/P808/F1，删除 UTMOSv2 |
 | P1-2 10%–35% TA | **已修** | `2dd458d`；改为 10% 全段 TA + 段内 ~35% 静默 |
 | P1-3 AVF 9B/时间戳链 | **已修** | `2dd458d`；AVF 7B；时间戳链归 Audio Flamingo Next |
-| P1-4 本地 WeMM | **已修文档 + 已下载** | `c393439` + 权重 20.98GB；GitCode LFS；5 个 shard SHA OK；服务需 patched vLLM |
+| P1-4 本地 WeMM | **已修文档 + 已下载 + smoke** | `c393439` + 权重 20.98GB；5 个 shard SHA OK；Transformers 5.2 文本/视频音频 smoke 通过（21.22GB 显存）；vLLM 待部署 |
 | P1-5 Omni 原生视频/Decisions | **已修代码** | `c393439`；新增 `--media-mode`/`--sample-fps`/`--max-frames`，`video_url` 测试通过 |
 | P1-6 1.88s/13.7× | **已修数字** | `2dd458d`；逐条 `elapsed_ms` 中位 1.41s、均值 2.10s |
 | P1-7 ForcedAligner 32ms | **已修** | `2dd458d`；改为 80ms |

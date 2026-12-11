@@ -24,7 +24,7 @@
 
 ### 2. 已下载强力模型权重
 - 现行提纯核心：`Nemotron-3 Diarization`、`ReDimNet2-Plus`、`Brouhaha`、`DNSMOS`、`InsightFace buffalo_l`；
-- 可扩展升级权重（路径与状态已核验）：`WeMM-Video-9B`（20.98G，GitCode LFS，5 shard SHA OK）、`Qwen3-Omni-30B-A3B-Instruct`（66G）、`Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16`（62G）、`MiniCPM-o-4_5`（19G）、`nvidia/audio-flamingo-next-hf`（16G）、`SAM-Audio large`（14.86G）、`SAM-Audio judge`（6.14G）、`StableSyncNet`（1.61G `.pt` + 1.61G ONNX）、`FireRedVAD`（6.8M）、`BiSeNet 79999_iter.pth` + `bisenet_face_parsing.onnx`（147M）、`Qwen3-ASR-1.7B` + `Qwen3-ForcedAligner-0.6B`、`PE-A-Frame-Large`（5.5G）、`AV-HuBERT` 代码仓。完整路径/体积/许可见 [`model_asset_manifest.md`](model_asset_manifest.md)。
+- 可扩展升级权重（路径与状态已核验）：`WeMM-Video-9B`（20.98G，GitCode LFS，5 shard SHA OK）、`Qwen3-Omni-30B-A3B-Instruct`（66G）、`Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16`（62G）、`MiniCPM-o-4_5`（19G）、`nvidia/audio-flamingo-next-hf`（16G）、`SAM-Audio large`（14.86G）、`SAM-Audio judge`（6.14G）、`StableSyncNet`（1.61G `.pt` + 1.61G ONNX）、`FireRedVAD`（6.8M）、`BiSeNet 79999_iter.pth` + `bisenet_face_parsing.onnx`（147M）、`Qwen3-ASR-1.7B` + `Qwen3-ForcedAligner-0.6B`、`PE-A-Frame-Large`（5.5G）、`AV-HuBERT` 代码仓。完整路径/体积/许可见 [`model_asset_manifest.md`](model_asset_manifest.md)；WeMM 的 Transformers smoke 运行说明见 [`wemm_runtime.md`](wemm_runtime.md)。
 
 ---
 

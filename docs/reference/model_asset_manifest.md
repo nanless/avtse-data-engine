@@ -9,7 +9,7 @@
 
 | 模型 | 本地路径 | 实际体积 | 用途 | 许可/备注 |
 | :--- | :--- | ---: | :--- | :--- |
-| `WeMM-Video-9B` BF16 | `/root/group-shared/voiceprint/models/a800_2gpus/code/model_weights/WeMM-Video-9B` | 20.98G | 本地 Omni 灰区裁判（可选主力） | Apache-2.0；GitCode Tencent-Hunyuan LFS；5 个 shard SHA OK；服务需 patched vLLM |
+| `WeMM-Video-9B` BF16 | `/root/group-shared/voiceprint/models/a800_2gpus/code/model_weights/WeMM-Video-9B` | 20.98G | 本地 Omni 灰区裁判（可选主力） | Apache-2.0；5 个 shard SHA OK；Transformers 5.2 文本+视频音频 smoke 跑通（21.22GB 显存）；vLLM 待部署 |
 | `Qwen3-Omni-30B-A3B-Instruct` | `/root/group-shared/voiceprint/models/a800_2gpus/code/model_weights/Qwen--Qwen3-Omni-30B-A3B-Instruct` | 66G | 本地 Omni 默认备选 | 见上游模型卡；权重为冷备符号链接 |
 | `Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16` | `/root/group-shared/voiceprint/models/a800_2gpus/code/model_weights/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16` | 62G | 本地 Omni 备选 | NVIDIA Open Model License；见模型卡 |
 | `MiniCPM-o-4_5` | `/root/group-shared/voiceprint/models/MiniCPM-o-4_5` | 19G | 端侧/全双工 Omni 备选 | 见上游模型卡 |
