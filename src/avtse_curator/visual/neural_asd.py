@@ -6,13 +6,80 @@ while guaranteeing zero regressions when ONNX weights are not yet provisioned.
 """
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
+import cv2
+import librosa
 import numpy as np
+from scipy import signal
 
+from avtse_curator.audio.onnx_models import create_ort_session
 from avtse_curator.visual.asd_sync import ASDSyncScores, score_multicontext_asd_and_sync
 from avtse_curator.visual.cropper import StabilizedVisualTrack
 from avtse_curator.visual.face_tracker import TrackedClipFaces
+
+
+class StableSyncNetOnnxScorer:
+    """Clip-level StableSyncNet sync scorer (16-frame pixel model, ONNX).
+
+    Input contract: 16 lower-half RGB frames (48x128x256) + 80x52 log-mel.
+    Output: cosine similarity between the two 2048-d embeddings; [-1, 1].
+    """
+
+    def __init__(self, onnx_path: str | Path | None, *, device_id: int = 0) -> None:
+        self.onnx_path = Path(onnx_path) if onnx_path else None
+        self.sess: Any = None
+        self.backend = "disabled"
+        if self.onnx_path is not None and self.onnx_path.is_file():
+            self.sess = create_ort_session(self.onnx_path, device_id=device_id, gpu_mem_limit_gb=4.0)
+            self.backend = "stable_syncnet_onnx"
+
+    @staticmethod
+    def build_inputs(
+        frames_rgb: np.ndarray,
+        audio_16k: np.ndarray,
+        *,
+        start_frame: int = 0,
+        num_frames: int = 16,
+        mel_frames: int = 52,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        frames = np.asarray(frames_rgb, dtype=np.uint8)
+        if frames.ndim != 4 or len(frames) == 0:
+            raise ValueError(f"frames_rgb must be (T,H,W,3), got {frames.shape}")
+        idx = [min(max(0, int(start_frame) + i), len(frames) - 1) for i in range(int(num_frames))]
+        lower: list[np.ndarray] = []
+        for i in idx:
+            img = cv2.resize(frames[i], (256, 256), interpolation=cv2.INTER_LINEAR)
+            lower.append(img[128:256, :, :])
+        image = np.stack(lower, axis=0)  # (16,128,256,3)
+        image = image.transpose(0, 3, 1, 2).reshape(num_frames * 3, 128, 256).astype(np.float32) / 127.5 - 1.0
+
+        wav = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
+        wav = signal.lfilter([1.0, -0.97], [1.0], wav) if wav.size else wav
+        if wav.size < 800:
+            wav = np.pad(wav, (0, 800 - wav.size))
+        spec = np.abs(librosa.stft(wav, n_fft=800, hop_length=200, win_length=800))
+        mel_basis = librosa.filters.mel(sr=16000, n_fft=800, n_mels=80, fmin=55, fmax=7600)
+        mel = np.dot(mel_basis, spec)
+        mel = 20.0 * np.log10(np.maximum(np.exp(-100.0 / 20.0 * np.log(10.0)), mel)) - 20.0
+        mel = np.clip(2.0 * 4.0 * ((mel + 100.0) / 100.0) - 4.0, -4.0, 4.0)
+        start = int(round((float(start_frame) / 25.0) * 16000.0 / 200.0))
+        chunk = mel[:, start : start + mel_frames]
+        if chunk.shape[1] < mel_frames:
+            chunk = np.pad(chunk, ((0, 0), (0, mel_frames - chunk.shape[1])), constant_values=-4.0)
+        audio = chunk[None, None, :, :].astype(np.float32)
+        return image[None, ...], audio
+
+    def score_clip(self, frames_rgb: np.ndarray, audio_16k: np.ndarray, *, start_frame: int = 0) -> float | None:
+        if self.sess is None:
+            return None
+        image, audio = self.build_inputs(frames_rgb, audio_16k, start_frame=start_frame)
+        out = self.sess.run(None, {"image_sequences": image, "audio_sequences": audio})
+        v = np.asarray(out[0], dtype=np.float32).reshape(-1)
+        a = np.asarray(out[1], dtype=np.float32).reshape(-1)
+        denom = float(np.linalg.norm(v) * np.linalg.norm(a)) + 1e-8
+        return float(np.clip(np.dot(v, a) / denom, -1.0, 1.0))
 
 
 class NeuralASDAndSyncScorer:
@@ -23,11 +90,13 @@ class NeuralASDAndSyncScorer:
         *,
         neural_asd_fn: Any | None = None,
         neural_sync_fn: Any | None = None,
+        stable_syncnet: StableSyncNetOnnxScorer | None = None,
         neural_blend_weight: float = 0.70,
     ) -> None:
         self.neural_blend_weight = float(np.clip(neural_blend_weight, 0.0, 1.0))
         self.neural_asd_fn = neural_asd_fn
         self.neural_sync_fn = neural_sync_fn
+        self.stable_syncnet = stable_syncnet
         if neural_asd_fn is not None and neural_sync_fn is not None:
             self.backend = "neural_asd+neural_sync"
         elif neural_asd_fn is not None:
@@ -82,6 +151,17 @@ class NeuralASDAndSyncScorer:
         vis_track: StabilizedVisualTrack,
     ) -> ASDSyncScores:
         base = score_multicontext_asd_and_sync(frames_rgb, audio_16k, tracked, vis_track)
+        if self.stable_syncnet is not None:
+            try:
+                s = self.stable_syncnet.score_clip(frames_rgb, audio_16k)
+                if s is not None and len(base.p_sync) > 0:
+                    base = self.fuse_neural_and_heuristic_scores(
+                        base,
+                        neural_sync_25hz=np.full(len(base.p_sync), float(np.clip((s + 1.0) / 2.0, 0.0, 1.0)), dtype=np.float32),
+                        blend_weight=self.neural_blend_weight,
+                    )
+            except Exception:
+                pass
         n_asd = self.neural_asd_fn(frames_rgb, audio_16k, tracked, vis_track) if self.neural_asd_fn is not None else None
         n_sync = self.neural_sync_fn(frames_rgb, audio_16k, tracked, vis_track) if self.neural_sync_fn is not None else None
         if n_asd is not None or n_sync is not None:

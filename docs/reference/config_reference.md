@@ -57,6 +57,7 @@
 | `visual.duplicate_box_cos_thresh` | `0.92` | 同帧重叠检测框身份余弦去重阈值 |
 | `visual.min_valid_face_ratio` | `0.85` | 参考人脸在场率下限 |
 | `visual.lip_occlusion_onnx` | `""` | 可选 BiSeNet face-parsing ONNX 路径；空字符串 = 几何 fallback |
+| `visual.stable_syncnet_onnx` | `""` | 可选 StableSyncNet 16 帧 ONNX 路径；空字符串 = 仅 heuristic sync |
 | `visual.detect_stride` | `2` | SCRFD 抽帧步长（首秒与硬切边界自动强制 25Hz 全检） |
 | `visual.rec_keyframe_stride` | `5` | 稳定单人脸批处理 ArcFace 抽取步长（帧） |
 | `arbitration_fsm.platinum_min_dur_s` | `1.2` | Pass-1 白金声纹自举最短累计时长（秒） |
@@ -80,6 +81,7 @@
 | :--- | :--- | :--- |
 | `quality_gates.hpf_cutoff_hz` | `20.0` | 4 阶零相位高通截止频率（Hz） |
 | `quality_gates.stage1_signal.{min_active_speech_sec, min_active_rms_dbfs, max_clipping_ratio, min_eff_bandwidth_hz}` | `1.20, -48.0, 0.0020, 6400.0` | 第 1 级物理信号硬门控 |
+| `quality_gates.stable_syncnet_blend_weight` | `0.50` | 启用 StableSyncNet ONNX 时与 heuristic sync 的融合权重 |
 | `quality_gates.stage2_visual.{min_face_presence_ratio, anchor_max_norm_dist, min_face_sharpness_lap_var, max_dup_frame_frac}` | `0.85, 0.28, 25.0, 0.55` | 第 2 级视觉连续性、清晰度（拉普拉斯方差）与有效帧率硬门控 |
 | `quality_gates.stage3_av_sync.{min_av_sync_mean, min_asd_target_mean}` | `0.42, 0.42` | 第 3 级音画同步门控 |
 | `quality_gates.stage4_purity.{max_overlap_ratio, max_boundary_overlap, max_competitor_asd_mean, min_sliding_sv_cos, max_bgm_enr_db, min_hard_snr_db}` | `0.05, 0.38, 0.35, 0.42, -14.0, 5.0` | 第 4 级单人纯净度门控（不拦截自然混响 C50/DNSMOS） |

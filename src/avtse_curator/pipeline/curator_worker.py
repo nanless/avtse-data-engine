@@ -55,9 +55,10 @@ from avtse_curator.pipeline.state_machine import (
     extract_best_cutfree_clean_segment,
     run_trimodal_25hz_fsm,
 )
-from avtse_curator.visual.asd_sync import evaluate_span_av_sync, score_multicontext_asd_and_sync
+from avtse_curator.visual.asd_sync import evaluate_span_av_sync
 from avtse_curator.visual.cropper import extract_stabilized_visual_track, occlusion_arrays_to_events
 from avtse_curator.visual.face_tracker import MultiFaceDetector, track_target_and_competitors
+from avtse_curator.visual.neural_asd import NeuralASDAndSyncScorer, StableSyncNetOnnxScorer
 from avtse_curator.visual.occlusion_models import BiSeNetLipOcclusionDetector
 
 
@@ -277,6 +278,14 @@ class MultiCorpusAVTSECurator:
         if lip_onnx and Path(lip_onnx).is_file():
             self.lip_occlusion_detector = BiSeNetLipOcclusionDetector(lip_onnx, device_id=self.device_id)
 
+        self.asd_scorer = NeuralASDAndSyncScorer()
+        sync_onnx = str(cfg.get("visual.stable_syncnet_onnx", "") or "")
+        if sync_onnx and Path(sync_onnx).is_file():
+            self.asd_scorer = NeuralASDAndSyncScorer(
+                stable_syncnet=StableSyncNetOnnxScorer(sync_onnx, device_id=self.device_id),
+                neural_blend_weight=float(cfg.get("quality_gates.stable_syncnet_blend_weight", 0.50)),
+            )
+
     def process_decoded_clip(
         self,
         clip: DecodedAVClip,
@@ -402,9 +411,7 @@ class MultiCorpusAVTSECurator:
         )
 
         # 3. Multi-context ASD + global +-15-lag A/V synchronizability scoring
-        asd_sync = score_multicontext_asd_and_sync(
-            clip.frames_rgb, clip.audio_16k, tracked, vis_track
-        )
+        asd_sync = self.asd_scorer.score_clip(clip.frames_rgb, clip.audio_16k, tracked, vis_track)
 
         # 4. Two-pass platinum voiceprint self-enrollment + 25Hz sliding trajectory
         fsm_cfg = self.cfg.get("arbitration_fsm", {})

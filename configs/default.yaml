@@ -46,6 +46,7 @@ visual:
   duplicate_box_cos_thresh: 0.92 # Face embedding cosine collision threshold
   min_valid_face_ratio: 0.85
   lip_occlusion_onnx: ""         # Optional BiSeNet face-parsing ONNX; empty = geometric fallback
+  stable_syncnet_onnx: ""        # Optional StableSyncNet 16-frame ONNX; empty = heuristic sync only
   detect_stride: 2               # Stride-2 SCRFD detection with cut-frame & first-second full 25Hz override
   rec_keyframe_stride: 5         # Batched (b=32) ArcFace extraction cadence on steady single-face tracks
 
@@ -105,6 +106,7 @@ quality_gates:
   stage3_av_sync:
     min_av_sync_mean: 0.42
     min_asd_target_mean: 0.42
+  stable_syncnet_blend_weight: 0.50  # Blend weight when StableSyncNet ONNX is enabled
   stage4_purity:
     max_overlap_ratio: 0.05
     max_boundary_overlap: 0.38

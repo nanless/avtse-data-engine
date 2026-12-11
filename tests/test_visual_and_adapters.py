@@ -21,6 +21,7 @@ from avtse_curator.visual.face_tracker import (
     deduplicate_frame_detections,
     track_target_and_competitors,
 )
+from avtse_curator.visual.neural_asd import StableSyncNetOnnxScorer
 
 
 def test_deduplicate_frame_detections_merges_colliding_boxes() -> None:
@@ -199,6 +200,15 @@ def test_savgol_cropper_stabilizes_crop_and_zeros_occluded_frames() -> None:
     )
     assert np.all(vis_onnx.occlusion_type_25hz[present] == OCCLUSION_FULL)
     assert np.allclose(vis_onnx.occlusion_severity_25hz[present], 0.93)
+
+
+def test_stable_syncnet_onnx_input_contract() -> None:
+    frames = np.zeros((20, 112, 112, 3), dtype=np.uint8)
+    audio = np.zeros(16000 * 2, dtype=np.float32)
+    image, mel = StableSyncNetOnnxScorer.build_inputs(frames, audio, start_frame=2)
+    assert image.shape == (1, 48, 128, 256)
+    assert mel.shape == (1, 1, 80, 52)
+    assert image.dtype == np.float32 and mel.dtype == np.float32
 
 
 def test_avspeech_metadata_index_and_multiclip_grouping() -> None:
