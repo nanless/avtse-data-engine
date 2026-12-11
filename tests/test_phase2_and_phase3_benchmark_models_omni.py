@@ -33,6 +33,7 @@ from avtse_curator.omni import (
     OpenAICompatibleOmniClient,
     parse_omni_judge_json,
 )
+from avtse_curator.omni.prompts import AVTSE_OMNI_JUDGE_SYSTEM_PROMPT
 from avtse_curator.pipeline.quality_gates import VisualSpanGateMetrics, evaluate_five_stage_clean_gates
 from avtse_curator.visual.asd_sync import ASDSyncScores
 from avtse_curator.visual.neural_asd import NeuralASDAndSyncScorer
@@ -191,6 +192,8 @@ def test_phase3_omni_prompt_parsing_payload_and_dual_blind_auditor(tmp_path: Pat
     assert parsed["admit_as_clean_target"] is True
     assert parsed["occlusion_object"] == "hand"
     assert parsed["post_lock_occluded_monologue"] is True
+    assert "目标身份一致性" in AVTSE_OMNI_JUDGE_SYSTEM_PROMPT
+    assert "没有目标人物开口" in AVTSE_OMNI_JUDGE_SYSTEM_PROMPT
 
     # Payload builder encodes frames + audio cleanly without requiring live network
     client = OpenAICompatibleOmniClient(OmniModelEndpoint("wemm", "http://127.0.0.1:8000/v1", "tencent/WeMM-Video-9B"))

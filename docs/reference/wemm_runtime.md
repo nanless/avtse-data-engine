@@ -78,6 +78,8 @@ avtse-omni-audit --parquet ... --assets-dir ... --max-clips 1 \
 | `frames_plus_audio` | 1 | true | 0.95 | null |
 | `video_url` | 1 | true | 0.95 | null |
 
+5 条分桶校准（A1/A3/A4 接受，A2 目标缺席与 A5 假动嘴拒绝）已通过；首轮 A2 误收后，在 system prompt 增加“目标身份一致性/目标缺席必须拒绝”规则修复。5/5 返回合法 JSON、`raw_error=null`。
+
 服务端限制：
 
 - 单进程 + `MODEL_LOCK`，同一时刻只跑一个 generate；适合 smoke/低并发，不适合生产吞吐。

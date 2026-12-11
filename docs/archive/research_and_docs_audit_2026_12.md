@@ -409,5 +409,6 @@
 - 峰值 CUDA：**20.98GB**；文本请求约 2.8s。
 - `avtse-omni-audit --media-mode frames_plus_audio`：1 条 BORDERLINE，`admit_as_clean_target=true`、`confidence=0.95`、`raw_error=null`。
 - `avtse-omni-audit --media-mode video_url`：同一条，`admit_as_clean_target=true`、`confidence=0.95`、`raw_error=null`。
+- **5 条分桶校准**：A1/A3/A4 接受，A2（目标全程闭嘴、旁人说话）与 A5（假动嘴硬负例）拒绝；5/5 JSON 解析成功、`raw_error=null`。首轮 A2 曾被误收，加入“目标身份一致性/目标缺席必须拒绝”规则后修复。
 - 限制：单进程 `MODEL_LOCK`、最多 8 帧、仅 base64 data URI、不支持 streaming/tools/并发批处理；生产并发仍建议 patched vLLM。
 - 运行说明与限制见 `docs/reference/wemm_runtime.md`。
