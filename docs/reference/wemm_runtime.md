@@ -78,7 +78,7 @@ avtse-omni-audit --parquet ... --assets-dir ... --max-clips 1 \
 | `frames_plus_audio` | 1 | true | 0.95 | null |
 | `video_url` | 1 | true | 0.95 | null |
 
-5 条分桶校准（A1/A3/A4 接受，A2 目标缺席与 A5 假动嘴拒绝）已通过；首轮 A2 误收后，在 system prompt 增加“目标身份一致性/目标缺席必须拒绝”规则修复。5/5 返回合法 JSON、`raw_error=null`。
+13 条 Track A 分桶校准已通过：**13/13 返回合法 JSON、`raw_error=null`**；A1（3/3）、A3（3/3）、A4（2/2）、A6（1/1）接受；A2 目标缺席（2/2）与 A5 假动嘴（2/2）拒绝。首轮 A2 曾误收，在 system prompt 增加“目标身份一致性/目标缺席必须拒绝”规则后修复。13 条约 108s（单进程串行）。
 
 服务端限制：
 
