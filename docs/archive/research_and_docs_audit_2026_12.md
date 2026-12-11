@@ -412,3 +412,14 @@
 - **5 条分桶校准**：A1/A3/A4 接受，A2（目标全程闭嘴、旁人说话）与 A5（假动嘴硬负例）拒绝；5/5 JSON 解析成功、`raw_error=null`。首轮 A2 曾被误收，加入“目标身份一致性/目标缺席必须拒绝”规则后修复。
 - 限制：单进程 `MODEL_LOCK`、最多 8 帧、仅 base64 data URI、不支持 streaming/tools/并发批处理；生产并发仍建议 patched vLLM。
 - 运行说明与限制见 `docs/reference/wemm_runtime.md`。
+
+---
+
+## 十一、FireRedVAD AED smoke（2026-12-11）
+
+- 隔离 runtime：`/root/group-shared/voiceprint/models/a800_2gpus/code/fireredvad_runtime/pydeps`（`fireredvad==0.0.2` + kaldiio/kaldi-native-fbank/textgrid）。
+- `FireRedVADAEDWrapper` 已支持自动识别 `.../FireRedVAD/AED` 子目录。
+- A1 常规对话：speech 0.9204 / singing 0.0035 / music 0.0217。
+- A5 假动嘴硬负例：speech 0.8945 / singing 0.0033 / music 0.0221。
+- 当前为 advisory，不写回 Parquet、不进 `stage4_purity`；需 20–50 条 BGM/歌唱片段校准后再考虑硬门控。
+- 运行说明见 `docs/reference/audio_events_runtime.md`。

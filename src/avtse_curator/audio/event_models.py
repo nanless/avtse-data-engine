@@ -33,6 +33,8 @@ class FireRedVADAEDWrapper:
 
     def __init__(self, model_dir: str | Path | None = None) -> None:
         self.model_dir = Path(model_dir) if model_dir else None
+        if self.model_dir is not None and (self.model_dir / "AED").is_dir():
+            self.model_dir = self.model_dir / "AED"
         self._aed: Any = None
         self.backend = "swipe_fallback"
         if self.model_dir and self.model_dir.is_dir():
