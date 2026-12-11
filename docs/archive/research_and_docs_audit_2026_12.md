@@ -244,7 +244,7 @@
 ### P2-9 `docs/06` 的 58 项单测是历史快照
 
 - `docs/06_V2_ROOT_CAUSE_FIXES_OCCLUSION_AND_RETENTION_AUDIT.md:3` 写“14 个测试文件共 58 个单元测试函数”。
-- 当前 `pytest --collect-only` 为 **85** 项；该文档是 v2.1.0 历史审计，建议在标题/开头加“历史快照，当前为 85 项”，避免读者误以为仓库只有 58 项。
+- 当前 `pytest --collect-only` 为 **87** 项；该文档是 v2.1.0 历史审计，建议在标题/开头加“历史快照，当前为 87 项”，避免读者误以为仓库只有 58 项。
 
 ### P2-10 `client.py` 的“支持所有 Omni”声明过宽
 
@@ -290,7 +290,7 @@
 
 本机证据：
 
-- `pytest --collect-only` 收集 **85** 项测试；2026-12-11 实跑 **85 项全部通过（exit 0）**。`scripts/build_weekly_report_video.py` 生成视频为 **43.222 s、1280×720、25 fps、H.264/AAC、4,050,514 B**。
+- `pytest --collect-only` 收集 **87** 项测试；2026-12-11 实跑 **87 项全部通过（exit 0）**。`scripts/build_weekly_report_video.py` 生成视频为 **43.222 s、1280×720、25 fps、H.264/AAC、4,042,375 B**。
 - `outputs/demo_production_v2p3/demo/demo_summary.json`：4/4 条 MP4 的 `lag_ms=0.0`，`moov_first=true`。
 - `outputs/demo_production_v2p3/demo_benchmark/benchmark_card.json`：13 条 episode、6 个 bucket、manifest SHA-256 存在。
 - `outputs/demo_production_v2p3/dedup_manifest.json`：114 条 AVSpeech 正样本、55 个 cluster、train/eval 重合 0。
@@ -348,3 +348,39 @@
 - `src/avtse_curator/cli.py:472-570`
 - `src/avtse_curator/omni/client.py:24-120`
 - `src/avtse_curator/omni/judge.py:189-192`
+
+---
+
+## 八、修复状态（2026-12-11 收敛记录）
+
+| 审计项 | 状态 | 提交/证据 |
+| :--- | :--- | :--- |
+| P0-1 Fu et al. 方向 | **已修** | `3ffa8a2`；`docs/archive/literature_review_2022_2026.md` |
+| P0-2 AV-SpeakerBench 75.1 | **已修** | `3ffa8a2`；改为官方 Gemini 3 Pro 77.62 / Gemini 2.5 Pro 73.04 |
+| P1-1 REAL-TSE 指标 | **已修** | `3ffa8a2`；TER/SpkSim/P808/F1，删除 UTMOSv2 |
+| P1-2 10%–35% TA | **已修** | `2dd458d`；改为 10% 全段 TA + 段内 ~35% 静默 |
+| P1-3 AVF 9B/时间戳链 | **已修** | `2dd458d`；AVF 7B；时间戳链归 Audio Flamingo Next |
+| P1-4 本地 WeMM | **已修文档** | `c393439`；WeMM 标可选/待下载，本地默认 Qwen3-Omni |
+| P1-5 Omni 原生视频/Decisions | **已修代码** | `c393439`；新增 `--media-mode`/`--sample-fps`/`--max-frames`，`video_url` 测试通过 |
+| P1-6 1.88s/13.7× | **已修数字** | `2dd458d`；逐条 `elapsed_ms` 中位 1.41s、均值 2.10s |
+| P1-7 ForcedAligner 32ms | **已修** | `2dd458d`；改为 80ms |
+| P1-8 SAM-Audio/SyncNet/BiSeNet | **已修文档** | `c393439`；新增 `docs/reference/model_asset_manifest.md`，缺失资产标待核验 |
+| P2-1 厂商自报标注 | **已修** | `2dd458d`；WeMM/Qwen3.8/Nemotron/SAM 3.1/Nemotron-Diar 等加标签 |
+| P2-2 数据数量口径 | **已修** | `2dd458d`；OpenSLR28/Chinese-LiPS/RoomReader 口径 |
+| P2-3 114 口径 | **已修** | `052e90f`；周报改为 AVSpeech 114 + CANDOR 69 + Chinese-LiPS 11 |
+| P2-4 build hash | **已修** | `052e90f`；周报/portal 重建为 `052e90f`，benchmark 仍为冻结的 `3598193` |
+| P2-5 JSON 画像/写回 | **已澄清** | `c393439`；文档改为“输出 JSON 语义画像”，未声称 Parquet 写回 |
+| P2-6 Treble 引用 | **已修** | `2dd458d`；MB-RIRs 与 Treble 贡献拆开 |
+| P2-7 AVF 非商业许可 | **已修** | `2dd458d`；选型表标注非商业许可 |
+| P2-8 docs/05 措辞 | **已修** | `2dd458d`；改为“300 条中准入 79 条” |
+| P2-9 docs/06 历史测试数 | **已修** | `2dd458d`；标注 v2.1 历史快照，当前 87 项 |
+| P2-10 client 支持范围 | **已修** | `c393439`；改为 OpenAI-compatible，模型特定字段需适配 |
+| P2-11 20.8ms 早退 | **已标注** | `2dd458d`；注明单次实测、逐条日志未归档 |
+
+### 复验结果
+
+- `pytest`：**87 passed（exit 0）**。
+- `ruff check src scripts tests`：**All checks passed**。
+- 周报视频：**43.222 s、1280×720、25 fps、H.264/AAC、4,042,375 B、0.00 ms**。
+- Demo portal：4/4 MP4 `lag_ms=0.0`；4 个 HTML 的本地引用 0 缺失；`http://127.0.0.1:18898/` 与 weekly MP4 均 200。
+- 剩余非阻塞项：`20.8 ms` 早退仍无逐条归档；`avtse-omni-audit` 仍只输出 JSON（未做 Parquet 写回）；benchmark 数据冻结在 `3598193`，周报/portal 代码为 `052e90f`。
