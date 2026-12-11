@@ -33,6 +33,6 @@
 - **`Gemini 3.1 Pro / 3.8 Flash / Gemini 4 Hydrogen & Neon`（2026）**：视觉推理与说话人归因强项；AV-SpeakerBench 官方榜单可核对分数为 **Gemini 3 Pro (Thinking) 77.62%**、**Gemini 2.5 Pro (Thinking) 73.04%**（Gemini 3.1/3.8/4 未在官方榜单找到可核对分数）。与 `WeMM-Video-9B` / `Qwen3.8-Omni-Flash` 组成双盲黄金测试集投票器时，必须使用同一官方榜单口径，不得把不同 benchmark 的分数合并。
 
 ### 3. 2025–2026 专精音视频基础模型（替换手工启发式 + 评测）
-- **ASD**：`C³ASD`（ECCV 2026, 1.02M，论文自报 clean mAP 93.8、抗遮挡抗噪）/`ROAM-ASD`（2026-09，论文自报 AVA 96.5、WASD 98.8）/`LoCoNet+LASER`；官方 `stable_syncnet.pt` 1.61GB 下载中（HF 镜像较慢），`stable_syncnet16.onnx` 待导出。
+- **ASD**：`C³ASD`（ECCV 2026, 1.02M，论文自报 clean mAP 93.8、抗遮挡抗噪）/`ROAM-ASD`（2026-09，论文自报 AVA 96.5、WASD 98.8）/`LoCoNet+LASER`；官方 `stable_syncnet.pt` 1.61GB 已下载（SHA256 匹配），`stable_syncnet16.onnx` 已导出并 ONNX Runtime 跑通。
 - **真实遮挡分割与素材建库**：`Meta SAM 3.1 Object Multiplex`（2026-03，官方 16 objects/32 fps/128 objects ~7×；“4 GB FP16”为二手评测口径，非 Meta 官方数字）用于文本提示自动追踪 `hand/microphone/cup/mask`；`BiSeNet 79999_iter.pth` 已下载并导出 `bisenet_face_parsing.onnx`，ONNX Runtime 已跑通。
 - **VAD / 日志 / 伴奏 / 无参考评测**：本机已有 `Nemotron-3 Diarization`（VoiceArena **initial** 榜单 14.72% DER，厂商自报/结果可能变化）、`FireRedVAD`（Speech/Singing/Music AED）、`Qwen3-ASR-1.7B + Qwen3-ForcedAligner-0.6B`（**80 ms** 词级时间戳）、以及 `Meta SAM-Audio` + `SAM-Audio Judge (SAJ)`（**权重已下载：large 14.86GB / judge 6.14GB；推理代码待接入**；仅作只读残差探针与真实测试集无参考感知打分，**严禁覆写训练真值 `.target.wav`**！）。

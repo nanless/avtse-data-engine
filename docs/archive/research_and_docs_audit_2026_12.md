@@ -364,7 +364,7 @@
 | P1-5 Omni 原生视频/Decisions | **已修代码** | `c393439`；新增 `--media-mode`/`--sample-fps`/`--max-frames`，`video_url` 测试通过 |
 | P1-6 1.88s/13.7× | **已修数字** | `2dd458d`；逐条 `elapsed_ms` 中位 1.41s、均值 2.10s |
 | P1-7 ForcedAligner 32ms | **已修** | `2dd458d`；改为 80ms |
-| P1-8 SAM-Audio/SyncNet/BiSeNet | **已修文档 + 已下载** | `c393439`；SAM large 14.86G / judge 6.14G；BiSeNet `.pth` + ONNX；StableSyncNet `.pt` 1.61G（下载中） |
+| P1-8 SAM-Audio/SyncNet/BiSeNet | **已修文档 + 已下载 + ONNX** | `c393439`；SAM large 14.86G / judge 6.14G；BiSeNet `.pth` + ONNX；StableSyncNet `.pt` 1.61G + ONNX，均跑通 |
 | P2-1 厂商自报标注 | **已修** | `2dd458d`；WeMM/Qwen3.8/Nemotron/SAM 3.1/Nemotron-Diar 等加标签 |
 | P2-2 数据数量口径 | **已修** | `2dd458d`；OpenSLR28/Chinese-LiPS/RoomReader 口径 |
 | P2-3 114 口径 | **已修** | `052e90f`；周报改为 AVSpeech 114 + CANDOR 69 + Chinese-LiPS 11 |
@@ -396,6 +396,6 @@
 | `SAM-Audio judge` | ModelScope `facebook/sam-audio-judge` | 6.14GB；`model.safetensors` 大小 6,135,257,784 B |
 | `FireRedVAD` | HF `FireRedTeam/FireRedVAD` | VAD / Stream-VAD / AED 三套权重 |
 | `BiSeNet` | HF `ManyOtherFunctions/face-parse-bisent` | `.pth` SHA256 `468e13...` OK；已导出 `bisenet_face_parsing.onnx`，ORT 跑通 |
-| `StableSyncNet` | HF `ByteDance/LatentSync-1.6` | 官方 `.pt` 1.61GB 下载中；HF 镜像较慢，curl 续传 |
+| `StableSyncNet` | HF `ByteDance/LatentSync-1.6` | 官方 `.pt` 1.61GB，SHA256 匹配；已导出 `stable_syncnet16.onnx`，ORT 跑通 |
 
 核验脚本：`scripts/audit_model_assets.py`。完整路径与许可见 `docs/reference/model_asset_manifest.md`，下载来源见 `docs/archive/model_download_2026_12.md`。

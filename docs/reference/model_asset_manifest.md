@@ -16,7 +16,7 @@
 | `audio-flamingo-next-hf` | `/root/group-shared/voiceprint/models/a800_2gpus/code/model_weights/audio-flamingo-next-hf` | 16G | 音频理解/时序推理 | 见上游模型卡 |
 | `SAM-Audio large` | `/root/group-shared/voiceprint/models/a800_2gpus/code/model_weights/sam-audio-large` | 14.86G | 只读残差探针（SAJ） | SAM License；ModelScope `facebook/sam-audio-large`；`checkpoint.pt` 14,861,356,211 B |
 | `SAM-Audio judge` | `/root/group-shared/voiceprint/models/a800_2gpus/code/model_weights/sam-audio-judge` | 6.14G | SAJ 感知评分 | SAM License；ModelScope `facebook/sam-audio-judge`；`model.safetensors` 6,135,257,784 B |
-| `StableSyncNet` | `/root/group-shared/voiceprint/models/a800_2gpus/code/model_weights/stable_syncnet` | 1.61G | 口型同步/ASD 可选 hook | ByteDance `LatentSync-1.6` 官方 `.pt`（下载中）；ONNX 导出待做 |
+| `StableSyncNet` | `/root/group-shared/voiceprint/models/a800_2gpus/code/model_weights/stable_syncnet` | 1.61G `.pt` + 1.61G ONNX | 口型同步/ASD 可选 hook | 官方 `stable_syncnet.pt` SHA256 `77678d...`；`stable_syncnet16.onnx` 已导出，ORT 跑通 `(1,48,128,256)+(1,1,80,52) → 2×2048` |
 | `FireRedVAD` | `/root/group-shared/voiceprint/models/a800_2gpus/code/model_weights/FireRedVAD` | 6.8M | Speech/Singing/Music AED | Apache-2.0；VAD / Stream-VAD / AED 三套权重 |
 | `BiSeNet face-parsing` | `/root/group-shared/voiceprint/models/a800_2gpus/code/model_weights/face-parse-bisent` | 147M | 像素级嘴唇遮挡 | `79999_iter.pth` SHA256 `468e13...`；已导出 `bisenet_face_parsing.onnx`，ONNX Runtime 跑通 |
 | `Nemotron-3 Diarization` ONNX | `/root/group-shared/voiceprint/annotation_v2_20261125/models_v80/nemotron-3-diarization-onnx/onnx/` | 571M（FP16 191M data） | 10ms 8-speaker diarization / VAD | 见模型卡；`model.onnx` 依赖 external data |
@@ -29,7 +29,6 @@
 
 | 项目 | 状态 | 说明 |
 | :--- | :--- | :--- |
-| `stable_syncnet16.onnx` | 待导出 | 官方 `stable_syncnet.pt` 已下载；`neural_asd.py` 的 ONNX hook 还没有对应文件 |
 | `WeMM-Video-9B` 服务 | 待部署 | 权重已落盘；需 patched vLLM 0.18.0/0.31.0 或 Transformers `trust_remote_code` |
 | `SAM-Audio` 推理代码 | 待接入 | 权重已落盘；需 `facebookresearch/sam-audio` 与 `sam_audio` 包；当前只作为只读资产 |
 

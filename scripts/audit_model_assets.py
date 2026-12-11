@@ -41,6 +41,7 @@ ASSETS: list[tuple[str, Path, int | None, str | None]] = [
         1605328746,
         "77678d13861a02d6e83d0b169962175b6266be773f1f6f85fda2b0182e225118",
     ),
+    ("StableSyncNet ONNX", ROOT / "stable_syncnet" / "stable_syncnet16.onnx", None, None),
     ("Nemotron-3 Diarization ONNX", ONNX_ROOT / "model.onnx", None, None),
     ("Nemotron-3 Diarization ONNX data", ONNX_ROOT / "model.onnx_data", None, None),
 ]
