@@ -10,6 +10,7 @@ from avtse_curator.io.avspeech_meta import AVSpeechAnnotation, AVSpeechMetadataI
 from avtse_curator.io.corpus_adapters import JSONLManifestCorpusAdapter, detect_hard_shot_cuts
 from avtse_curator.visual.asd_sync import score_multicontext_asd_and_sync
 from avtse_curator.visual.cropper import (
+    OCCLUSION_FULL,
     StabilizedVisualTrack,
     _compute_mar_from_detection,
     extract_stabilized_visual_track,
@@ -188,6 +189,16 @@ def test_savgol_cropper_stabilizes_crop_and_zeros_occluded_frames() -> None:
     assert vis.mouth_gray.shape == (T, 88, 88)
     assert int(np.max(vis.face_rgb[20:25])) == 0
     assert int(np.max(vis.face_rgb[5])) > 0
+
+    class _FakeLipOcclusion:
+        def detect_frame(self, face_rgb: np.ndarray, kps5: np.ndarray) -> tuple[int, float]:
+            return OCCLUSION_FULL, 0.93
+
+    vis_onnx = extract_stabilized_visual_track(
+        frames, tracked, crop_size=112, mouth_roi_size=88, lip_occlusion_detector=_FakeLipOcclusion()
+    )
+    assert np.all(vis_onnx.occlusion_type_25hz[present] == OCCLUSION_FULL)
+    assert np.allclose(vis_onnx.occlusion_severity_25hz[present], 0.93)
 
 
 def test_avspeech_metadata_index_and_multiclip_grouping() -> None:

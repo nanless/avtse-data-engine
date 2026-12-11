@@ -56,6 +56,7 @@
 | `visual.viterbi_switch_penalty` | `0.35` | Viterbi 防串人跳变惩罚系数 |
 | `visual.duplicate_box_cos_thresh` | `0.92` | 同帧重叠检测框身份余弦去重阈值 |
 | `visual.min_valid_face_ratio` | `0.85` | 参考人脸在场率下限 |
+| `visual.lip_occlusion_onnx` | `""` | 可选 BiSeNet face-parsing ONNX 路径；空字符串 = 几何 fallback |
 | `visual.detect_stride` | `2` | SCRFD 抽帧步长（首秒与硬切边界自动强制 25Hz 全检） |
 | `visual.rec_keyframe_stride` | `5` | 稳定单人脸批处理 ArcFace 抽取步长（帧） |
 | `arbitration_fsm.platinum_min_dur_s` | `1.2` | Pass-1 白金声纹自举最短累计时长（秒） |

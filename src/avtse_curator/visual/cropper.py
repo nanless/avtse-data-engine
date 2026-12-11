@@ -211,6 +211,7 @@ def _detect_crop_lip_occlusion(warped_rgb: np.ndarray, pts5: np.ndarray) -> tupl
 def extract_stabilized_visual_track(
     frames_rgb: np.ndarray, tracked: TrackedClipFaces, *, crop_size: int = 112,
     mouth_roi_size: int = 88, savgol_window_frames: int = 9, savgol_polyorder: int = 2,
+    lip_occlusion_detector: Any | None = None,
 ) -> StabilizedVisualTrack:
     T = int(frames_rgb.shape[0])
     sc = float(crop_size) / 112.0
@@ -243,7 +244,10 @@ def extract_stabilized_visual_track(
         if m_aff is None:
             continue
         w_img = cv2.warpAffine(frames_rgb[t], m_aff, (crop_size, crop_size), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
-        ot, os_val = _detect_crop_lip_occlusion(w_img, pts)
+        if lip_occlusion_detector is not None:
+            ot, os_val = lip_occlusion_detector.detect_frame(w_img, pts)
+        else:
+            ot, os_val = _detect_crop_lip_occlusion(w_img, pts)
         frgb[t], occ_t[t], occ_s[t] = w_img, ot, os_val
         mp = cv2.cvtColor(w_img[max(0, myc - hm) : min(crop_size, myc + hm), max(0, mxc - hm) : min(crop_size, mxc + hm)], cv2.COLOR_RGB2GRAY)
         mr = cv2.resize(mp, (mouth_roi_size, mouth_roi_size), interpolation=cv2.INTER_LINEAR)

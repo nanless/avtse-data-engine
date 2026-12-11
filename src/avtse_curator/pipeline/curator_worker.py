@@ -58,6 +58,7 @@ from avtse_curator.pipeline.state_machine import (
 from avtse_curator.visual.asd_sync import evaluate_span_av_sync, score_multicontext_asd_and_sync
 from avtse_curator.visual.cropper import extract_stabilized_visual_track, occlusion_arrays_to_events
 from avtse_curator.visual.face_tracker import MultiFaceDetector, track_target_and_competitors
+from avtse_curator.visual.occlusion_models import BiSeNetLipOcclusionDetector
 
 
 CURATED_PARQUET_SCHEMA = pa.schema(
@@ -271,6 +272,10 @@ class MultiCorpusAVTSECurator:
             device_id=self.device_id,
             gpu_mem_limit_gb=min(ort_mem_gb, 1.5),
         )
+        self.lip_occlusion_detector = None
+        lip_onnx = str(cfg.get("visual.lip_occlusion_onnx", "") or "")
+        if lip_onnx and Path(lip_onnx).is_file():
+            self.lip_occlusion_detector = BiSeNetLipOcclusionDetector(lip_onnx, device_id=self.device_id)
 
     def process_decoded_clip(
         self,
@@ -393,6 +398,7 @@ class MultiCorpusAVTSECurator:
             mouth_roi_size=int(self.cfg.get("visual.mouth_roi_size", 88)),
             savgol_window_frames=int(self.cfg.get("visual.savgol_window_frames", 9)),
             savgol_polyorder=int(self.cfg.get("visual.savgol_polyorder", 2)),
+            lip_occlusion_detector=self.lip_occlusion_detector,
         )
 
         # 3. Multi-context ASD + global +-15-lag A/V synchronizability scoring

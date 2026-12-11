@@ -18,7 +18,7 @@
 | `SAM-Audio judge` | `/root/group-shared/voiceprint/models/a800_2gpus/code/model_weights/sam-audio-judge` | 6.14G | SAJ 感知评分 | SAM License；ModelScope `facebook/sam-audio-judge`；`model.safetensors` 6,135,257,784 B |
 | `StableSyncNet` | `/root/group-shared/voiceprint/models/a800_2gpus/code/model_weights/stable_syncnet` | 1.61G `.pt` + 1.61G ONNX | 口型同步/ASD 可选 hook | 官方 `stable_syncnet.pt` SHA256 `77678d...`；`stable_syncnet16.onnx` 已导出，ORT 跑通 `(1,48,128,256)+(1,1,80,52) → 2×2048` |
 | `FireRedVAD` | `/root/group-shared/voiceprint/models/a800_2gpus/code/model_weights/FireRedVAD` | 6.8M | Speech/Singing/Music AED | Apache-2.0；VAD / Stream-VAD / AED 三套权重 |
-| `BiSeNet face-parsing` | `/root/group-shared/voiceprint/models/a800_2gpus/code/model_weights/face-parse-bisent` | 147M | 像素级嘴唇遮挡 | `79999_iter.pth` SHA256 `468e13...`；已导出 `bisenet_face_parsing.onnx`，ONNX Runtime 跑通 |
+| `BiSeNet face-parsing` | `/root/group-shared/voiceprint/models/a800_2gpus/code/model_weights/face-parse-bisent` | 147M | 像素级嘴唇遮挡 | `79999_iter.pth` SHA256 `468e13...`；已导出 `bisenet_face_parsing.onnx`，ORT 跑通；已接入 `visual.lip_occlusion_onnx` 可选开关（默认关闭） |
 | `Nemotron-3 Diarization` ONNX | `/root/group-shared/voiceprint/annotation_v2_20261125/models_v80/nemotron-3-diarization-onnx/onnx/` | 571M（FP16 191M data） | 10ms 8-speaker diarization / VAD | 见模型卡；`model.onnx` 依赖 external data |
 | `Qwen3-ASR-1.7B` | `/root/group-shared/voiceprint/models/Qwen3-ASR-1.7B_7278e1e` | 4.4G | ASR | 见上游模型卡 |
 | `Qwen3-ForcedAligner-0.6B` | `/root/group-shared/voiceprint/models/models--Qwen--Qwen3-ForcedAligner-0.6B` | 1.8G | 80 ms 词级时间戳 | 见上游模型卡 |

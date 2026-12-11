@@ -364,7 +364,7 @@
 | P1-5 Omni 原生视频/Decisions | **已修代码** | `c393439`；新增 `--media-mode`/`--sample-fps`/`--max-frames`，`video_url` 测试通过 |
 | P1-6 1.88s/13.7× | **已修数字** | `2dd458d`；逐条 `elapsed_ms` 中位 1.41s、均值 2.10s |
 | P1-7 ForcedAligner 32ms | **已修** | `2dd458d`；改为 80ms |
-| P1-8 SAM-Audio/SyncNet/BiSeNet | **已修文档 + 已下载 + ONNX** | `c393439`；SAM large 14.86G / judge 6.14G；BiSeNet `.pth` + ONNX；StableSyncNet `.pt` 1.61G + ONNX，均跑通 |
+| P1-8 SAM-Audio/SyncNet/BiSeNet | **已修文档 + 已下载 + ONNX + BiSeNet 接入** | `c393439`；SAM large 14.86G / judge 6.14G；BiSeNet `.pth` + ONNX，已接入 `visual.lip_occlusion_onnx`；StableSyncNet `.pt` + ONNX 已跑通 |
 | P2-1 厂商自报标注 | **已修** | `2dd458d`；WeMM/Qwen3.8/Nemotron/SAM 3.1/Nemotron-Diar 等加标签 |
 | P2-2 数据数量口径 | **已修** | `2dd458d`；OpenSLR28/Chinese-LiPS/RoomReader 口径 |
 | P2-3 114 口径 | **已修** | `052e90f`；周报改为 AVSpeech 114 + CANDOR 69 + Chinese-LiPS 11 |

@@ -48,6 +48,13 @@ class BiSeNetLipOcclusionDetector:
             self.in_name = self.sess.get_inputs()[0].name
             self.backend = "bisenet_face_parsing_onnx"
 
+    def detect_frame(self, face_rgb_112: np.ndarray, kps5: np.ndarray) -> tuple[int, float]:
+        """Run the ONNX parser on one aligned 112x112 face (or fall back to geometry)."""
+        face = np.asarray(face_rgb_112, dtype=np.uint8)[None, ...]
+        pts = np.asarray(kps5, dtype=np.float32)[None, ...]
+        occ_t, occ_s = self.detect_sequence(face, pts, np.ones(1, dtype=bool), batch_size=1)
+        return int(occ_t[0]), float(occ_s[0])
+
     @staticmethod
     def _classify_lip_pixel_ratio(lip_ratio: float) -> tuple[int, float]:
         """Convert fraction of canonical mouth box classified as lip/mouth into `(occ_type, severity)`."""
@@ -84,7 +91,10 @@ class BiSeNetLipOcclusionDetector:
         mean = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
         std = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
         sz = self.input_size
-        bs = max(1, int(batch_size))
+        # Some exported BiSeNet graphs have a fixed batch=1 input; process one face per run.
+        input_batch = self.sess.get_inputs()[0].shape[0]
+        fixed_batch_one = isinstance(input_batch, int) and int(input_batch) == 1
+        bs = 1 if fixed_batch_one else max(1, int(batch_size))
 
         for k0 in range(0, len(vis_idx), bs):
             sub_idx = vis_idx[k0 : k0 + bs]
